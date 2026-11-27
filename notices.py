@@ -349,21 +349,28 @@ _FENCE = re.compile(r"```[^\n]*\n(?P<body>.*?)```", re.S)
 
 
 def whatsapp_watch_body(text: str) -> str:
-    """A WhatsApp watch report as its first card reads on a phone: who wrote and what, then the draft,
-    instead of the hidden chat tag and the card's Markdown (the draft sits in a code fence, which
-    ``plain`` drops). Empty when the report has no card."""
+    """A WhatsApp watch report as its first card with a draft or a "needs you" reads on a phone: who
+    wrote and what, then the draft, instead of the hidden chat tag and the card's Markdown (the draft
+    sits in a code fence, which ``plain`` drops). Empty when no card has one: a report of only
+    "Settled:" cards (rechecks that found nothing waiting, 28 Nov 2026) is not worth an alert."""
     text = _HTML_COMMENT.sub("", text)
-    card = _WA_CARD.search(text)
-    if not card:
-        return ""
-    said = plain(card.group("said")).strip().strip('"\u201c\u201d')
-    lines = [clip(f"{card.group('who').strip()}: {said}", 200)]
-    fence = _FENCE.search(text, card.end())
-    if fence and fence.group("body").strip():
-        lines.append(clip("Draft: " + " ".join(fence.group("body").split()), 220))
-    elif "needs you" in text[card.start():].lower():
-        lines.append("Needs you")
-    return "\n".join(lines)
+    cards = list(_WA_CARD.finditer(text))
+    for index, card in enumerate(cards):
+        part = text[card.end():cards[index + 1].start() if index + 1 < len(cards) else len(text)]
+        said = plain(card.group("said")).strip().strip('"\u201c\u201d')
+        first = clip(f"{card.group('who').strip()}: {said}", 200)
+        fence = _FENCE.search(part)
+        if fence and fence.group("body").strip():
+            return first + "\n" + clip("Draft: " + " ".join(fence.group("body").split()), 220)
+        if "needs you" in part.lower():
+            return first + "\nNeeds you"
+    return ""
+
+
+def quiet_watch_report(name: str, text: str) -> bool:
+    """A WhatsApp watch run whose cards all say "Settled:": the app takes it in, and no alert goes."""
+    return ("whatsapp watch" in (name or "").lower() and bool(_WA_CARD.search(_HTML_COMMENT.sub("", text)))
+            and not whatsapp_watch_body(text))
 
 
 def task(*, job_id: str, name: str, gateway_name: str, text: str, failed: bool) -> Notice:

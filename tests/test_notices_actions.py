@@ -181,3 +181,14 @@ def test_a_whatsapp_watch_report_reads_as_its_card_and_draft():
     assert notice.body == "Mum: What r u saying\nDraft: Sorry Mum. Just say 1 or 2."
     other = notices.task(job_id="x", name="Project status", gateway_name="HQ", text="<!-- x -->\nAll good", failed=False)
     assert other.body == "All good" and other.title == "Project status"
+
+
+def test_a_whatsapp_watch_report_of_settled_cards_sends_no_alert():
+    """28 Nov 2026: a recheck that finds nothing waiting writes a "Settled:" card, and no alert goes."""
+    settled = "<!-- wa: business:1@g.us -->\n**Bhavana (ETID @ Pune Design, business, 00:16)**: Ok\nSettled: Aparna answered at 00:20"
+    assert notices.quiet_watch_report("WhatsApp watch", settled)
+    draft = ("<!-- wa: business:145@lid -->\n**Mum (Mum, business, 17:14)**: Hi\nSettled: done\n\n"
+             "<!-- wa: business:2@lid -->\n**Shafi (Shafi, business, 17:20)**: RA3?\n```\nSending today.\n```")
+    assert not notices.quiet_watch_report("WhatsApp watch", draft)
+    assert notices.whatsapp_watch_body(draft) == "Shafi: RA3?\nDraft: Sending today."
+    assert not notices.quiet_watch_report("Project status", settled)

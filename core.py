@@ -22,7 +22,7 @@ from .relay import DEAD_TOKEN_REASONS, Delivery, Relay
 from .store import WAITING_KINDS, Store, recent_reads
 
 logger = logging.getLogger("hermes_app_push")
-VERSION = "1.4.11"
+VERSION = "1.4.12"
 
 DEFAULT_PREFERENCES = {
     "approvals": True,          # approvals and questions
@@ -942,6 +942,8 @@ class Push:
             name = name or getattr(execution, "job_name", "") or ""
             job_id = job_id or getattr(execution, "job_id", "") or ""
         failed = str(chat_id or "").lower() in ("fail", "failed", "failure", "failures")
+        if not failed and notices.quiet_watch_report(name, text):
+            return {"success": True, "message_id": "", "devices": 0}
         notice = notices.task(job_id=job_id, name=name or "Scheduled task", gateway_name=self.gateway_name(),
                               text=text, failed=failed)
         state = self.store.read()
