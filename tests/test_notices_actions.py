@@ -169,3 +169,15 @@ def test_reply_with_buttons_keeps_reply_category(monkeypatch):
     assert reply.category == notices.REPLY
     req = notices.apns_request(device, reply, {"id": "inst_1", "name": "Home Server"}, open_count=0, resolved=[])
     assert req["payload"]["aps"]["category"] == "REPLY"
+
+
+def test_a_whatsapp_watch_report_reads_as_its_card_and_draft():
+    """27 Nov 2026: the push showed Watchman's hidden chat tag and dropped the draft (a code fence)."""
+
+    report = ("<!-- wa: business:145@lid -->\n**Mum (Mum, business, 17:14)**: \"What r u saying\"\n\n"
+              "```\nSorry Mum.\nJust say 1 or 2.\n```\nSource: Mike chat")
+    notice = notices.task(job_id="5d59", name="WhatsApp watch", gateway_name="HQ", text=report, failed=False)
+    assert notice.title == "Watchman · draft ready"
+    assert notice.body == "Mum: What r u saying\nDraft: Sorry Mum. Just say 1 or 2."
+    other = notices.task(job_id="x", name="Project status", gateway_name="HQ", text="<!-- x -->\nAll good", failed=False)
+    assert other.body == "All good" and other.title == "Project status"

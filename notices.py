@@ -343,11 +343,36 @@ def widget(*, payload: dict, session_id: str, chat: str, gateway_name: str, bot:
         extra={"widget_type": payload.get("type"), "private": private, **({"bot": bot} if bot else {})})
 
 
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+_WA_CARD = re.compile(r"^\*\*(?P<who>[^*(]+?)\s*(?:\([^)]*\))?\s*\*\*\s*:?\s*(?P<said>.*)$", re.M)
+_FENCE = re.compile(r"```[^\n]*\n(?P<body>.*?)```", re.S)
+
+
+def whatsapp_watch_body(text: str) -> str:
+    """A WhatsApp watch report as its first card reads on a phone: who wrote and what, then the draft,
+    instead of the hidden chat tag and the card's Markdown (the draft sits in a code fence, which
+    ``plain`` drops). Empty when the report has no card."""
+    text = _HTML_COMMENT.sub("", text)
+    card = _WA_CARD.search(text)
+    if not card:
+        return ""
+    said = plain(card.group("said")).strip().strip('"\u201c\u201d')
+    lines = [clip(f"{card.group('who').strip()}: {said}", 200)]
+    fence = _FENCE.search(text, card.end())
+    if fence and fence.group("body").strip():
+        lines.append(clip("Draft: " + " ".join(fence.group("body").split()), 220))
+    elif "needs you" in text[card.start():].lower():
+        lines.append("Needs you")
+    return "\n".join(lines)
+
+
 def task(*, job_id: str, name: str, gateway_name: str, text: str, failed: bool) -> Notice:
+    watch = not failed and "whatsapp watch" in (name or "").lower()
+    body = (whatsapp_watch_body(text) if watch else "") or first_lines(_HTML_COMMENT.sub("", text), 4, 400, breaks=True)
     return Notice(
         kind="task_failed" if failed else "task", id=f"task-{short_hash(job_id or name)}",
-        thread=f"task:{job_id or name}", summary=name, title=name or "Scheduled task",
-        subtitle="Failed" if failed else "", body=first_lines(text, 4, 400, breaks=True) or ("Failed." if failed else "Done."),
+        thread=f"task:{job_id or name}", summary=name, title="Watchman · draft ready" if watch and "Draft:" in body else (name or "Scheduled task"),
+        subtitle="Failed" if failed else "", body=body or ("Failed." if failed else "Done."),
         hidden=(f"A task failed on {gateway_name}" if failed else f"A task finished on {gateway_name}"),
         extra={"job_id": job_id, "failed": failed})
 
