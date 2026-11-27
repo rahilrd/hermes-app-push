@@ -205,7 +205,7 @@ def test_register_status_and_bad_input(hermes):
     status = json.loads(handler('status {"device_id": "dev-status"}'))
     assert status["registered"] and status["relay_registered"] and status["gateway"]["name"] == "Test Mac"
     manifest = re.search(r"^version: (\S+)$", (PLUGIN_DIR / "plugin.yaml").read_text(), re.M).group(1)
-    assert status["version"] == manifest == "1.4.9"  # VERSION in core.py and plugin.yaml move together
+    assert status["version"] == manifest == "1.4.10"  # VERSION in core.py and plugin.yaml move together
     assert status["preferences"]["tasks"] == "all" and status["preferences"]["bots"] == "mentions"
     bad = json.loads(handler('register {"device_id": "x", "token": "zz"}'))
     assert bad["ok"] is False and "malformed" in bad["error"]
@@ -376,6 +376,22 @@ def test_sudo_and_clarify(hermes):
         assert content["questions"][0]["choices"][-1] == "other"          # the content extension shows all
         assert alert["payload"]["aps"]["category"] == "QUESTION"
         human.outcome = "submitted"
+
+
+def test_a_gateway_sessions_question_names_its_chat_not_its_route(hermes):
+    # Hermes 0.23.4's managed worker binds the prompt's session_key to the route; the chat is session_id.
+    plugins, handler = hermes
+    key, token = make_device(handler, "routed")
+    session, route = "20261127_route_test", "agent:main:local:dm:20261127_route_test"
+    plugins.invoke_hook("pre_tool_call", tool_name="clarify", session_id=session, args={"questions": [
+        {"question": "Ship today?", "choices": ["yes", "no"]}]})
+    plugins.invoke_hook("on_human_input_request", kind="clarify", request_id="hi_routed01", session_id=session,
+                        session_key=route, prompt="Ship today?")
+    content = opened(key, wait_for(lambda: next(iter(pushes_for(token, "alert")), None)))
+    assert content["session_id"] == session and content["choices"] == ["yes", "no"]
+    plugins.invoke_hook("on_human_input_resolved", kind="clarify", request_id="hi_routed01", session_id=session,
+                        session_key=route, outcome="submitted")
+    assert "hi_routed01" in opened(key, wait_for(lambda: next(iter(pushes_for(token, "background")), None)))["ids"]
 
 
 def test_reply_respects_presence_and_duration(hermes):
@@ -962,7 +978,8 @@ def test_an_unchanged_state_is_never_rewritten(copies, tmp_path, monkeypatch):
 def test_windows_permission_error_retry_and_exhaustion_cleanup(copies, tmp_path, monkeypatch):
     core = copies("app_push_win_replace")
     store_module = sys.modules["app_push_win_replace.store"]
-    store = core.Store(tmp_path, lock_timeout=0.05)
+    # Seconds for the retry half, so a busy machine still fits two denied replaces in the sharing window.
+    store = core.Store(tmp_path, lock_timeout=5.0)
     store.update(lambda s: s.__setitem__("card_cursors", {"default": 1}))
 
     real_replace = os.replace
@@ -981,6 +998,9 @@ def test_windows_permission_error_retry_and_exhaustion_cleanup(copies, tmp_path,
     assert store.read()["card_cursors"] == {"default": 2}
 
     # Persistent PermissionError past lock_timeout raises, preserves state, and cleans up .state-* tmp file.
+    # A short lock_timeout keeps this half fast.
+    store.lock_timeout = 0.05
+
     def always_denied(src, dst):
         raise PermissionError(13, "WinError 5: Access is denied", str(src), 5, str(dst))
 

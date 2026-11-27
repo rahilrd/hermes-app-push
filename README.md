@@ -16,8 +16,8 @@ published here with `Scripts/publish-push-plugin.sh`; send changes there.
 Each Bot is a Hermes profile with its own plugins, so install it in the root and in every profile:
 
 ```sh
-hermes plugins install vburojevic/hermes-app-push --enable
-for p in $(ls ~/.hermes/profiles 2>/dev/null); do hermes -p "$p" plugins install vburojevic/hermes-app-push --enable; done
+hermes plugins install rahilrd/hermes-app-push --enable
+for p in $(ls ~/.hermes/profiles 2>/dev/null); do hermes -p "$p" plugins install rahilrd/hermes-app-push --enable; done
 hermes gateway restart        # registers the apppush delivery and starts the Board and tidy watcher
 ```
 

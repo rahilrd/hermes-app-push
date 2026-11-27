@@ -24,6 +24,7 @@ from . import crypto
 APPROVAL, QUESTION, REPLY, MESSAGE, TASK, OPEN = "APPROVAL", "QUESTION", "REPLY", "MESSAGE", "TASK", "OPEN"
 CARD, BOARD = "CARD", "BOARD"  # a board card needs you (Reply, Open); a card's other news (Open)
 MEMORY = "MEMORY"  # an approval titled "Save to memory?": Save, Don't Save (docs/memory.md)
+ACTION = "ACTION"  # per-bot alert with 1 to 3 plugin-supplied buttons (id, title, money)
 # A card fill waiting for the person's OK (tools/browser_vault_tool.py _confirm_payment_fill): Hermes
 # asks through the gateway's approval queue under this surface, and the app answers it only on its card,
 # with Face ID (docs/web.md §4.3).
@@ -49,12 +50,17 @@ KINDS = {
     "tidied": (OPEN, "passive", 0.2, "Hermes tidied its skills"),
     # A widget request in a reply (docs/widgets.md §12): Open only, answered on its card.
     "widget": (OPEN, "time-sensitive", 1.0, "Hermes needs your OK"),
+    # A per-bot alert with 1 to 3 plugin-supplied buttons (id, title, money).
+    "action": (ACTION, "active", 0.8, "Hermes has an action for you"),
 }
 CARD_KINDS = ("card_needs_you", "card_review", "card_stopped", "card_done")
 
 MAX_BODY = 400
 MAX_COMMAND = 600
 MAX_CHOICES = 3
+MAX_BUTTONS = 3
+MAX_BUTTON_ID = 40
+MAX_BUTTON_TITLE = 40
 MAX_PAYLOAD = 4096  # the relay's limit on a payload's JSON, and APNs's
 
 
@@ -75,7 +81,13 @@ class Notice:
 
     @property
     def category(self) -> str:
-        return MEMORY if self.kind == "approval" and self.extra.get("memory") else KINDS[self.kind][0]
+        if opens_only(self):
+            return OPEN
+        if self.kind == "approval" and self.extra.get("memory"):
+            return MEMORY
+        if self.kind == "action":
+            return ACTION if self.extra.get("buttons") else OPEN
+        return KINDS[self.kind][0]
 
     def content(self, gateway: dict, open_count: int, resolved: list[str], read: dict | None = None) -> dict:
         """``read``: the chats and rooms read lately (``store.recent_reads``), so the service extension clears
@@ -395,6 +407,46 @@ def message(*, room_id: str, room: str, member_id: str, bot: str, gateway_name: 
         extra={"room_id": room_id, "member_id": member_id, "bot": bot, "mention": mention})
 
 
+def clean_buttons(buttons: list[dict] | None) -> list[dict[str, Any]]:
+    """Normalizes 1 to 3 plugin-supplied alert buttons: id, redacted title, money flag."""
+    cleaned: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in buttons or []:
+        if not isinstance(raw, dict):
+            continue
+        bid = re.sub(r"[^A-Za-z0-9._-]", "", str(raw.get("id") or "").strip())[:MAX_BUTTON_ID]
+        title = clip(redact(str(raw.get("title") or "")), MAX_BUTTON_TITLE)
+        if not bid or not title or bid in seen:
+            continue
+        seen.add(bid)
+        entry: dict[str, Any] = {"id": bid, "title": title}
+        if raw.get("money"):
+            entry["money"] = True
+        cleaned.append(entry)
+        if len(cleaned) == MAX_BUTTONS:
+            break
+    return cleaned
+
+
+def action(*, action_id: str, session_id: str, chat: str, gateway_name: str, title: str, body: str,
+           buttons: list[dict], bot: str = "", profile: str = "", expires_at: float | None = None) -> Notice:
+    """A per-bot alert carrying 1 to 3 plugin-supplied buttons (id, title, money)."""
+    cleaned = clean_buttons(buttons)
+    who = bot or "Hermes"
+    heading = clip(redact(title), 120) or f"{who} needs your action"
+    text = first_lines(redact(body), 4, MAX_BODY, breaks=True) or "Open Hermes to see it."
+    extra: dict[str, Any] = {"buttons": cleaned}
+    if bot:
+        extra["bot"] = bot
+    if profile:
+        extra["profile"] = profile
+    return Notice(
+        kind="action", id=action_id or f"action-{short_hash(session_id + heading)}",
+        session_id=session_id, thread=session_id, summary=chat, title=heading, subtitle=chat,
+        body=text, hidden=f"Needs your action on {gateway_name}", expires_at=expires_at, extra=extra,
+    )
+
+
 # -- APNs requests ---------------------------------------------------------------------------------
 
 def opens_only(notice: Notice) -> bool:
@@ -406,9 +458,10 @@ def opens_only(notice: Notice) -> bool:
 
 def apns_request(device: dict, notice: Notice, gateway: dict, open_count: int, resolved: list[str],
                  read: dict | None = None) -> dict:
-    category, level, relevance, fallback = KINDS[notice.kind]
-    if notice.category == MEMORY:
-        category, level, fallback = MEMORY, "active", "Hermes wants to remember something"
+    _, level, relevance, fallback = KINDS[notice.kind]
+    category = notice.category
+    if category == MEMORY:
+        level, fallback = "active", "Hermes wants to remember something"
     if notice.kind == "widget" and notice.extra.get("widget_type") != "approval":
         level, relevance = "active", 0.8  # a question or a form waits; only approvals are time sensitive
     if opens_only(notice):
@@ -428,7 +481,7 @@ def apns_request(device: dict, notice: Notice, gateway: dict, open_count: int, r
         "push_type": "alert", "priority": 10 if level in ("time-sensitive", "active") else 5,
         "payload": {"aps": aps, "hermes": crypto.seal(device["public_key"], content)},
     }
-    if notice.request_id or notice.kind in ("reply", "task", "task_failed", "tidied", *CARD_KINDS):
+    if notice.request_id or notice.kind in ("reply", "task", "task_failed", "tidied", "action", *CARD_KINDS):
         request["collapse_id"] = (notice.request_id or notice.id)[:64]
     expiry = notice.expires_at or time.time() + 86_400
     request["expiration"] = int(expiry)

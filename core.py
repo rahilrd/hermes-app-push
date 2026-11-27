@@ -22,7 +22,7 @@ from .relay import DEAD_TOKEN_REASONS, Delivery, Relay
 from .store import WAITING_KINDS, Store, recent_reads
 
 logger = logging.getLogger("hermes_app_push")
-VERSION = "1.4.9"
+VERSION = "1.4.10"
 
 DEFAULT_PREFERENCES = {
     "approvals": True,          # approvals and questions
@@ -711,7 +711,9 @@ class Push:
                                session_key: str = "", prompt: str = "", **_: Any) -> None:
         if kind == "approval" or not request_id:
             return
-        session = session_key or session_id
+        # The chat is the agent's ``session_id``, as for approvals: a gateway session's managed worker keys
+        # its prompts by its route (``agent:main:local:…``), which names no chat the app can open.
+        session = session_id or session_key
         chat = self.chat_title(session)
         if kind == "clarify":
             timeout = _config_number("agent.clarify_timeout", 3600)
@@ -732,7 +734,8 @@ class Push:
                                       gateway_name=self.gateway_name(), what=prompt if kind == "sudo" else "",
                                       expires_at=expires_at)
             step = "Needs a password"
-        self.store.open_request(request_id, {"kind": notice.kind, "session": session, "expires_at": expires_at})
+        self.store.open_request(request_id, {"kind": notice.kind, "session": session, "key": session_key or session,
+                                             "expires_at": expires_at})
         self.deliver(notice)
         self._activity(session, {**(self._activity_state.get(session) or {}), "phase": "needsYou",
                                  "question": step, "request_id": request_id, "title": chat}, alert=True, force=True)
@@ -743,7 +746,7 @@ class Push:
             return
         closed, _remaining = self.store.close_requests([request_id])
         self.withdraw(closed)
-        session = session_key or session_id
+        session = session_id or session_key
         if session in self._active_sessions:
             state = {**(self._activity_state.get(session) or {}), "phase": "working", "step": "Continuing"}
             state.pop("question", None)
