@@ -583,6 +583,29 @@ def test_a_bots_own_turns_skip_the_reply_threshold(hermes):
     assert not pushes_for(token2, "alert")
 
 
+def test_pulse_checks_and_empty_reports_notify_nothing(hermes):
+    """Pulse's delivery check and its "found nothing" report are not news (Rahil, 28 Nov 2026); a
+    Pulse report with picks still notifies like any routine news the person waits on."""
+    plugins, handler = hermes
+    key, token = make_device(handler, "pulse", reply_after=0)
+    session = "20261128_pulse"
+
+    def turn(turn_id, user_message, answer):
+        plugins.invoke_hook("pre_llm_call", session_id=session, turn_id=turn_id, platform="tui",
+                            user_message=user_message)
+        plugins.invoke_hook("post_llm_call", session_id=session, turn_id=turn_id, assistant_response=answer)
+        plugins.invoke_hook("on_session_end", session_id=session, turn_id=turn_id, completed=True)
+
+    turn("probe-1", "Pulse delivery check pAAAA-1. Nothing to do: reply with one short line.", "Check arrived.")
+    turn("empty-1", "Pulse report r1.\n\nPulse went through what Hermes saw since 08:00 and found nothing worth "
+         "bringing up. Reply with exactly: Nothing worth bringing up right now.", "Nothing worth bringing up right now.")
+    time.sleep(0.5)
+    assert not pushes_for(token, "alert")
+    turn("picks-1", "Pulse report r2.\n\nPulse went through what Hermes saw since 13:00 and picked these to bring up.",
+         "1. [promise] Send Shafi the RA3 figures #12")
+    wait_for(lambda: len(pushes_for(token, "alert")) == 1)
+
+
 def test_silence_markers_notify_nothing(hermes):
     """A turn that ends in Hermes' silence marker is the agent choosing to say nothing: Hermes
     delivers nothing for it (a routine's "[SILENT] note" included), and neither does the push, though

@@ -22,7 +22,7 @@ from .relay import DEAD_TOKEN_REASONS, Delivery, Relay
 from .store import WAITING_KINDS, Store, recent_reads
 
 logger = logging.getLogger("hermes_app_push")
-VERSION = "1.4.13"
+VERSION = "1.4.14"
 
 DEFAULT_PREFERENCES = {
     "approvals": True,          # approvals and questions
@@ -554,7 +554,7 @@ class Push:
             self.store.open_request(notice.request_id, {"kind": "widget", "session": session,
                                                         "expires_at": notice.expires_at})
             self.deliver(notice, walked_away=turn.get("watching"))
-        elif completed and not silent and not turn.get("watch_delivery") and turn["text"].strip():
+        elif completed and not silent and not turn.get("watch_delivery") and turn.get("origin") != "quiet" and turn["text"].strip():
             notice = notices.reply(session_id=session, turn_id=turn_id, chat=chat, gateway_name=self.gateway_name(),
                                    text=turn["text"], seconds=seconds)
             if turn.get("profile"):
@@ -1094,6 +1094,11 @@ def _origin(user_message: Any) -> str:
         return "routine"
     if text.startswith("Message from 🤖 "):
         return "bot"
+    # Pulse (the Conduit plugin) checks its chat still takes turns, and reports when it found nothing:
+    # neither is news, so neither reply notifies (Rahil, 28 Nov 2026: "Pattu keeps notifying me that
+    # nothing is to be done"). A Pulse report with picks stays the person's news.
+    if text.startswith("Pulse delivery check ") or (text.startswith("Pulse report ") and "found nothing worth bringing up" in text):
+        return "quiet"
     return "person"
 
 
