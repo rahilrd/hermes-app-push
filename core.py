@@ -22,7 +22,7 @@ from .relay import DEAD_TOKEN_REASONS, Delivery, Relay
 from .store import WAITING_KINDS, Store, recent_reads
 
 logger = logging.getLogger("hermes_app_push")
-VERSION = "1.4.12"
+VERSION = "1.4.13"
 
 DEFAULT_PREFERENCES = {
     "approvals": True,          # approvals and questions
@@ -308,6 +308,8 @@ class Push:
         elif kind == "reply" and (not prefs["replies"] or (notice.extra.get("seconds", 0) < prefs["reply_after"]
                                                            and device_id not in (walked_away or set()))):
             return False
+        if kind == "draft":
+            return prefs["tasks"] == "all"
         if kind == "task" and prefs["tasks"] != "all":
             return False
         if kind == "task_failed" and prefs["tasks"] == "off":
@@ -362,6 +364,8 @@ class Push:
                 chats = [c for c in (notice.thread, notice.session_id) if c]
                 self.store.update(lambda data, d=device_id, r=request, c=chats: data.setdefault("held", {})
                                   .setdefault(d, {}).__setitem__(notice.request_id, {"request": r, "chats": c}))
+                continue
+            if notice.kind == "draft" and not self.store.claim_draft(device_id, notice.id):
                 continue
             self.relay.enqueue(Delivery(device_id, request, on_done=self._done(device_id)))
             sent += 1
@@ -486,14 +490,24 @@ class Push:
                         parent_session_id: str = "", user_message: Any = "", **_: Any) -> None:
         if not turn_id:
             return
+        profile = _profile()
+        watch_output = None
+        if profile == "watchman" and not parent_session_id and isinstance(user_message, str):
+            watch_output = notices.watch_bot_output(user_message)
         # A subagent's turn is part of its parent's; a messaging platform's chat notifies in that app.
         reports = not parent_session_id and str(platform or "").lower() in NOTIFY_PLATFORMS
         watching = {device_id for device_id, entry in self.store.read()["presence"].items()
                     if entry.get("state") == "foreground" and entry.get("session") == session_id}
         with self._lock:
             self._turns[turn_id] = {"session": session_id, "start": time.time(), "text": "", "reports": reports,
-                                    "watching": watching, "profile": _profile(), "origin": _origin(user_message)}
+                                    "watching": watching, "profile": profile, "origin": _origin(user_message),
+                                    "watch_delivery": watch_output is not None}
             self._active_sessions[session_id] = self._active_sessions.get(session_id, 0) + 1
+        if watch_output is not None:
+            # The inbound report already carries the cards. Give them to the relay queue before
+            # the Bot summarizes them.
+            for notice in notices.whatsapp_cards(watch_output):
+                self.deliver(notice)
         if reports:
             self._activity(session_id, {"phase": "working", "step": "Thinking", "started_at": time.time(),
                                         "title": self.chat_title(session_id)})
@@ -540,7 +554,7 @@ class Push:
             self.store.open_request(notice.request_id, {"kind": "widget", "session": session,
                                                         "expires_at": notice.expires_at})
             self.deliver(notice, walked_away=turn.get("watching"))
-        elif completed and not silent and turn["text"].strip():
+        elif completed and not silent and not turn.get("watch_delivery") and turn["text"].strip():
             notice = notices.reply(session_id=session, turn_id=turn_id, chat=chat, gateway_name=self.gateway_name(),
                                    text=turn["text"], seconds=seconds)
             if turn.get("profile"):
@@ -942,24 +956,34 @@ class Push:
             name = name or getattr(execution, "job_name", "") or ""
             job_id = job_id or getattr(execution, "job_id", "") or ""
         failed = str(chat_id or "").lower() in ("fail", "failed", "failure", "failures")
-        if not failed and notices.quiet_watch_report(name, text):
-            return {"success": True, "message_id": "", "devices": 0}
-        notice = notices.task(job_id=job_id, name=name or "Scheduled task", gateway_name=self.gateway_name(),
-                              text=text, failed=failed)
+        batch = notices.cron_notices(job_id=job_id, name=name or "Scheduled task", gateway_name=self.gateway_name(),
+                                    text=text, failed=failed)
         state = self.store.read()
-        sent = 0
+        sent = set()
+        error = None
         read = recent_reads(state)
-        for device_id, device in state["devices"].items():
-            if not self._wants(device_id, device, notice):
-                continue
-            request = notices.apns_request(device, notice, self.gateway(), len(state["requests"]), [], read)
-            try:
-                result = await asyncio.to_thread(self.relay.post, request)
-            except Exception as exc:
-                return {"error": f"app push: {exc}"}
-            self._handle_result(device_id, result)
-            sent += 1
-        return {"success": True, "message_id": notice.id, "devices": sent}
+        for notice in batch:
+            for device_id, device in state["devices"].items():
+                if not self._wants(device_id, device, notice):
+                    continue
+                draft = notice.kind == "draft"
+                if draft and not self.store.claim_draft(device_id, notice.id):
+                    continue
+                try:
+                    request = notices.apns_request(device, notice, self.gateway(), len(state["requests"]), [], read)
+                    result = await asyncio.to_thread(self.relay.post, request)
+                except Exception as exc:
+                    if draft:
+                        self.store.release_draft(device_id, notice.id)
+                    error = exc
+                    continue
+                self._handle_result(device_id, result)
+                if draft and result.get("status") != 200:
+                    self.store.release_draft(device_id, notice.id)
+                sent.add(device_id)
+        if error:
+            return {"error": f"app push: {error}"}
+        return {"success": True, "message_id": batch[0].id if batch else "", "devices": len(sent)}
 
     # -- helpers for hooks -----------------------------------------------------------------------------------
 

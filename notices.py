@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import json
 import re
 import time
@@ -24,6 +25,7 @@ from . import crypto
 APPROVAL, QUESTION, REPLY, MESSAGE, TASK, OPEN = "APPROVAL", "QUESTION", "REPLY", "MESSAGE", "TASK", "OPEN"
 CARD, BOARD = "CARD", "BOARD"  # a board card needs you (Reply, Open); a card's other news (Open)
 MEMORY = "MEMORY"  # an approval titled "Save to memory?": Save, Don't Save (docs/memory.md)
+DRAFT, DRAFT_NOTE = "DRAFT", "DRAFT_NOTE"
 ACTION = "ACTION"  # per-bot alert with 1 to 3 plugin-supplied buttons (id, title, money)
 # A card fill waiting for the person's OK (tools/browser_vault_tool.py _confirm_payment_fill): Hermes
 # asks through the gateway's approval queue under this surface, and the app answers it only on its card,
@@ -38,6 +40,7 @@ KINDS = {
     "reply": (REPLY, "active", 0.5, "Hermes replied"),
     "task": (TASK, "passive", 0.3, "A scheduled task finished"),
     "task_failed": (TASK, "active", 0.6, "A scheduled task failed"),
+    "draft": (DRAFT, "active", 0.6, "Draft ready"),
     "message": (MESSAGE, "active", 0.6, "New message"),
     "background": (OPEN, "passive", 0.2, "Background work finished"),
     "test": (OPEN, "active", 0.4, "Push notifications are on"),
@@ -87,13 +90,17 @@ class Notice:
             return MEMORY
         if self.kind == "action":
             return ACTION if self.extra.get("buttons") else OPEN
+        if self.kind == "draft" and not self.extra["whatsapp"].get("draft"):
+            return DRAFT_NOTE
         return KINDS[self.kind][0]
 
     def content(self, gateway: dict, open_count: int, resolved: list[str], read: dict | None = None) -> dict:
         """``read``: the chats and rooms read lately (``store.recent_reads``), so the service extension clears
         their notifications whenever this one arrives (docs/notifications.md §2, Reading)."""
-        data = {k: v for k, v in asdict(self).items() if v not in ("", None, {}) and k != "extra"}
-        data.update(self.extra)
+        fields = asdict(self)
+        extra = fields.pop("extra")
+        data = {k: v for k, v in fields.items() if v not in ("", None, {})}
+        data.update(extra)
         data.update({"v": 1, "category": self.category, "gateway": gateway, "open": open_count,
                      "resolved": resolved[:20], "sent_at": round(time.time(), 3)})
         if read and (read.get("chats") or read.get("rooms")):
@@ -344,41 +351,131 @@ def widget(*, payload: dict, session_id: str, chat: str, gateway_name: str, bot:
 
 
 _HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
-_WA_CARD = re.compile(r"^\*\*(?P<who>[^*(]+?)\s*(?:\([^)]*\))?\s*\*\*\s*:?\s*(?P<said>.*)$", re.M)
-_FENCE = re.compile(r"```[^\n]*\n(?P<body>.*?)```", re.S)
+_WA_TAG = re.compile(r"<!--\s*wa:\s*(business|personal):([A-Za-z0-9._+-]{1,64}@[A-Za-z0-9.]{1,32})\s*-->", re.I)
+_WA_HEADER = re.compile(r"^\*\*(?P<label>[^*]+?)\*\*(?P<rest>.*)$")
+_WA_FENCE = re.compile(r"^(`{3,})([A-Za-z0-9_-]*)[ \t]*$")
+_WA_NEED = re.compile(r"^needs you\b[,:. \t]*", re.I)
+_BOT_CRON = re.compile(r'^\[Cronjob "([^"\n]+)" output [^\n]*\]\n\n')
 
 
-def whatsapp_watch_body(text: str) -> str:
-    """A WhatsApp watch report as its first card with a draft or a "needs you" reads on a phone: who
-    wrote and what, then the draft, instead of the hidden chat tag and the card's Markdown (the draft
-    sits in a code fence, which ``plain`` drops). Empty when no card has one: a report of only
-    "Settled:" cards (rechecks that found nothing waiting, 28 Nov 2026) is not worth an alert."""
-    text = _HTML_COMMENT.sub("", text)
-    cards = list(_WA_CARD.finditer(text))
-    for index, card in enumerate(cards):
-        part = text[card.end():cards[index + 1].start() if index + 1 < len(cards) else len(text)]
-        said = plain(card.group("said")).strip().strip('"\u201c\u201d')
-        first = clip(f"{card.group('who').strip()}: {said}", 200)
-        fence = _FENCE.search(part)
-        if fence and fence.group("body").strip():
-            return first + "\n" + clip("Draft: " + " ".join(fence.group("body").split()), 220)
-        if "needs you" in part.lower():
-            return first + "\nNeeds you"
-    return ""
+def is_watch_job(name: str) -> bool:
+    return "whatsapp watch" in name.casefold()
 
 
-def quiet_watch_report(name: str, text: str) -> bool:
-    """A WhatsApp watch run whose cards all say "Settled:": the app takes it in, and no alert goes."""
-    return ("whatsapp watch" in (name or "").lower() and bool(_WA_CARD.search(_HTML_COMMENT.sub("", text)))
-            and not whatsapp_watch_body(text))
+def watch_bot_output(message: str) -> str | None:
+    """The inbound wrapper Hermes writes for a cron delivery to its Bot Chat."""
+    match = _BOT_CRON.match(message)
+    return message[match.end():] if match and is_watch_job(match[1]) else None
+
+
+def whatsapp_cards(text: str) -> list[Notice]:
+    """Tagged Watchman cards (docs/tasks.md §8). Read line by line so tags inside drafts and
+    fenced widget payloads can't be mistaken for more cards."""
+    cards: list[Notice] = []
+    tag: tuple[str, str] | None = None
+    header: tuple[str, str, str, str] | None = None
+    draft_lines: list[str] = []
+    need: str | None = None
+    settled = inline = False
+    fence = ""
+    draft_fence = False
+
+    def finish():
+        if not tag or not header or settled:
+            return
+        label, sender, chat, incoming = header
+        draft = "\n".join(draft_lines).strip()
+        if not draft and need is None:
+            return
+        account, jid = tag
+        thread = f"wa:{account}:{jid}"
+        card_id = "wa-" + short_hash(json.dumps([thread, label, incoming, draft, need], ensure_ascii=False))
+        fields = {"card_id": card_id, "account": account, "jid": jid, "sender": clip(redact(sender), 100),
+                  "chat": clip(redact(chat), 140), "incoming": cut(redact(incoming), MAX_BODY)}
+        if draft and (safe_draft := redact(draft)):
+            fields["draft"] = safe_draft
+        elif draft:
+            fields["draft_unavailable"] = True
+        if need is not None:
+            fields["needs_you"] = clip(redact(need), MAX_BODY)
+        cards.append(Notice(kind="draft", id=card_id, thread=thread, title="", body="", extra={"whatsapp": fields}))
+
+    for raw in text.split("\n"):
+        raw = raw.removesuffix("\r")
+        line = raw.strip()
+        if fence:
+            if line == fence:
+                fence = ""
+            elif draft_fence:
+                draft_lines.append(raw)
+            continue
+        if match := _WA_TAG.fullmatch(line):
+            finish()
+            tag = (match[1].lower(), match[2])
+            header = None
+            draft_lines, need, settled, inline = [], None, False, False
+        elif (match := _WA_HEADER.match(line)) and not inline:
+            label, rest = match["label"].strip(), match["rest"].strip()
+            if header:
+                finish()
+                tag, header = None, None
+            if not tag:
+                continue
+            if label.endswith(":"):
+                label = label[:-1].rstrip()
+            else:
+                if rest.startswith("(") and ")" in rest:
+                    metadata, rest = rest.split(")", 1)
+                    label += " " + metadata + ")"
+                rest = rest.lstrip()
+                if not rest.startswith(":"):
+                    continue
+                rest = rest[1:].strip()
+            sender, _, details = label.partition(" (")
+            chat = ", ".join(part for raw_part in details.removesuffix(")").split(",") if (part := raw_part.strip())
+                             and not part.lower().startswith(("personal", "business"))
+                             and not re.search(r"\d+:\d+|^\d+ [A-Za-z]{3} \d{4}$", part))
+            incoming = rest.strip('"“”')
+            if match := _WA_NEED.match(rest):
+                need, incoming = rest[match.end():], ""
+            header = (label, sender, chat or sender, incoming)
+        elif match := _WA_FENCE.fullmatch(line):
+            fence = match[1]
+            draft_fence = bool(header and need is None and not settled and not draft_lines
+                               and match[2].lower() in ("", "text", "plaintext"))
+            inline = False
+        elif not header:
+            continue
+        elif line.lower().startswith("draft:") and need is None and not settled and not draft_lines:
+            inline = True
+            if rest := line[6:].strip():
+                draft_lines.append(rest)
+        elif line.lower().startswith(("source:", "attach:")):
+            inline = False
+        elif inline:
+            draft_lines.append(raw)
+        elif not draft_lines and need is None:
+            if match := _WA_NEED.match(line):
+                need = line[match.end():]
+            elif line.lower().startswith("settled:"):
+                settled = True
+    if fence and draft_fence:
+        draft_lines.clear()
+    finish()
+    return cards
+
+
+def cron_notices(*, job_id: str, name: str, gateway_name: str, text: str, failed: bool) -> list[Notice]:
+    if not failed and is_watch_job(name):
+        return whatsapp_cards(text)
+    return [task(job_id=job_id, name=name, gateway_name=gateway_name, text=text, failed=failed)]
 
 
 def task(*, job_id: str, name: str, gateway_name: str, text: str, failed: bool) -> Notice:
-    watch = not failed and "whatsapp watch" in (name or "").lower()
-    body = (whatsapp_watch_body(text) if watch else "") or first_lines(_HTML_COMMENT.sub("", text), 4, 400, breaks=True)
+    body = first_lines(_HTML_COMMENT.sub("", text), 4, 400, breaks=True)
     return Notice(
         kind="task_failed" if failed else "task", id=f"task-{short_hash(job_id or name)}",
-        thread=f"task:{job_id or name}", summary=name, title="Watchman · draft ready" if watch and "Draft:" in body else (name or "Scheduled task"),
+        thread=f"task:{job_id or name}", summary=name, title=name or "Scheduled task",
         subtitle="Failed" if failed else "", body=body or ("Failed." if failed else "Done."),
         hidden=(f"A task failed on {gateway_name}" if failed else f"A task finished on {gateway_name}"),
         extra={"job_id": job_id, "failed": failed})
@@ -513,7 +610,12 @@ def apns_request(device: dict, notice: Notice, gateway: dict, open_count: int, r
         "push_type": "alert", "priority": 10 if level in ("time-sensitive", "active") else 5,
         "payload": {"aps": aps, "hermes": crypto.seal(device["public_key"], content)},
     }
-    if notice.request_id or notice.kind in ("reply", "task", "task_failed", "tidied", "action", *CARD_KINDS):
+    if notice.kind == "draft":
+        # APNs needs a stable per-chat key. The relay doesn't get the device encryption key or
+        # the address that went into this handle.
+        digest = hmac.new(device["public_key"].encode(), notice.thread.encode(), "sha256").hexdigest()
+        request["collapse_id"] = "wa:" + digest[:60]
+    elif notice.request_id or notice.kind in ("reply", "task", "task_failed", "tidied", "action", *CARD_KINDS):
         request["collapse_id"] = (notice.request_id or notice.id)[:64]
     expiry = notice.expires_at or time.time() + 86_400
     request["expiration"] = int(expiry)
@@ -540,6 +642,12 @@ def _fit(aps: dict, content: dict) -> None:
         if not read["chats"] and not read["rooms"]:
             content.pop("read")
             break
+    whatsapp = content.get("whatsapp")
+    if whatsapp and "draft" in whatsapp and payload_size(aps, content) > MAX_PAYLOAD:
+        # Copy Draft always copies the whole redacted draft. Long ones stay in Watchman.
+        whatsapp.pop("draft")
+        whatsapp["draft_unavailable"] = True
+        aps["category"] = content["category"] = DRAFT_NOTE
     while payload_size(aps, content) > MAX_PAYLOAD:
         texts = _texts(content)
         if not texts:

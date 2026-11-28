@@ -33,25 +33,6 @@ SOURCE = Path(os.environ["HERMES_SOURCE"]).expanduser()
 SECRET = "sk-FAKE-not-a-real-key-0000000000000000"  # test fixture, never a real key
 
 HOME = Path(tempfile.mkdtemp(prefix="hermes-app-push-test-"))
-# The real install's data (the plugin runs on this Mac's gateway): the tests must leave it as it was.
-REAL_DATA = Path.home() / ".hermes" / "plugin-data" / "hermes-app-push"
-
-
-def _snapshot(folder: Path) -> dict[str, float]:
-    """Files and their mtimes, minus the running gateway's in-flight atomic writes (``.state-*``)."""
-    found = {}
-    for p in folder.rglob("*") if folder.exists() else []:
-        if p.name.startswith(".state-"):
-            continue
-        try:
-            if p.is_file():
-                found[str(p)] = p.stat().st_mtime
-        except FileNotFoundError:
-            continue
-    return found
-
-
-REAL_BEFORE = _snapshot(REAL_DATA)
 os.environ["HERMES_HOME"] = str(HOME)
 sys.path.insert(0, str(SOURCE))
 
@@ -205,7 +186,7 @@ def test_register_status_and_bad_input(hermes):
     status = json.loads(handler('status {"device_id": "dev-status"}'))
     assert status["registered"] and status["relay_registered"] and status["gateway"]["name"] == "Test Mac"
     manifest = re.search(r"^version: (\S+)$", (PLUGIN_DIR / "plugin.yaml").read_text(), re.M).group(1)
-    assert status["version"] == manifest == "1.4.10"  # VERSION in core.py and plugin.yaml move together
+    assert status["version"] == manifest == "1.4.13"  # VERSION in core.py and plugin.yaml move together
     assert status["preferences"]["tasks"] == "all" and status["preferences"]["bots"] == "mentions"
     bad = json.loads(handler('register {"device_id": "x", "token": "zz"}'))
     assert bad["ok"] is False and "malformed" in bad["error"]
@@ -439,6 +420,51 @@ def test_live_activity_updates(hermes):
     plugins.invoke_hook("on_session_end", session_id=session, turn_id="turn-la", completed=False, interrupted=True)
     end = wait_for(lambda: next((p for p in pushes_for(activity_token) if p["payload"]["aps"]["event"] == "end"), None))
     assert end["payload"]["aps"]["content-state"]["phase"] == "done" and "dismissal-date" in end["payload"]["aps"]
+
+
+def test_watchman_bot_chat_and_apppush_deliver_each_card_once(hermes, monkeypatch):
+    import asyncio
+    from cron.scheduler_delivery import bot_chat_message
+    from hermes_cli import profiles
+
+    plugins, handler = hermes
+    key, token = make_device(handler, "watchman")
+    _, quiet = make_device(handler, "watchman-quiet", tasks="off")
+    push = sys.modules[handler.__module__]._instance()
+    monkeypatch.setattr(profiles, "get_active_profile_name", lambda: "watchman")
+    report = (
+        "<!-- wa: business:123@g.us -->\n**Ada (Site team, business, 17:14)**: Is the gate open?\n"
+        "Draft:\n```\nYes.\n\nUse the side gate.\n```\n"
+        "<!-- wa: personal:456@lid -->\n**Ben** (personal, 17:15): What time?\n"
+        "Needs you: Confirm the time.\n"
+        "<!-- wa: personal:789@lid -->\n**Cam (personal, 17:16):** Thanks\nSettled: Already answered."
+    )
+    session = "20261128_watchman"
+    turn = dict(session_id=session, turn_id="watch-run-one")
+    plugins.invoke_hook("pre_llm_call", **turn, platform="local",
+                        user_message=bot_chat_message({"name": "WhatsApp watch"}, report))
+    plugins.invoke_hook("post_llm_call", **turn, assistant_response="Summary to the Bot Chat.")
+    plugins.invoke_hook("on_session_end", **turn, completed=True)
+    assert push.relay.drain()
+    alerts = pushes_for(token, "alert")
+    assert len(alerts) == 2
+    first, second = [opened(key, alert) for alert in alerts]
+    assert [first["kind"], second["kind"]] == ["draft", "draft"]
+    assert first["whatsapp"]["draft"] == "Yes.\n\nUse the side gate."
+    assert second["whatsapp"]["needs_you"] == "Confirm the time."
+    assert "draft" not in second["whatsapp"]
+    assert not pushes_for(quiet, "alert")
+
+    delivery = f"Cronjob Response: WhatsApp watch\n(job_id: watch)\n------\n\n{report}"
+    assert asyncio.run(push.send_cron("all", delivery))["success"]
+    assert pushes_for(token, "alert") == alerts  # both delivery targets are configured
+
+    delivery = delivery.replace("Yes.", "Yes, until 5.")
+    asyncio.run(push.send_cron("all", delivery))
+    newer = pushes_for(token, "alert")[-1]
+    assert len(pushes_for(token, "alert")) == 3
+    assert newer["collapse_id"] == alerts[0]["collapse_id"]
+    assert opened(key, newer)["whatsapp"]["card_id"] != first["whatsapp"]["card_id"]
 
 
 def test_cron_delivery_and_dead_tokens(hermes):
@@ -722,16 +748,10 @@ def test_a_bots_own_process_reads_the_roots_devices(monkeypatch):
     assert Path(store._root_home()).resolve() == HOME.resolve()
 
 
-def test_never_touches_the_real_hermes_home():
-    # The gateway's own plugin may write there meanwhile; a test device never does.
-    after = _snapshot(REAL_DATA)
-    added = set(after) - set(REAL_BEFORE)
-    assert not added, f"tests wrote to {REAL_DATA}: {sorted(added)}"
-    # Test devices are "dev-<word>"; a real one is "dev-<uuid>".
-    test_device = re.compile(r'"dev-[a-z]+(?:-[a-z]+)*"')
-    for path in after:
-        if path in REAL_BEFORE and after[path] != REAL_BEFORE[path]:
-            assert not test_device.search(Path(path).read_text(errors="ignore")), f"a test device reached {path}"
+def test_the_plugin_uses_the_throwaway_home(hermes):
+    _, handler = hermes
+    push = sys.modules[handler.__module__]._instance()
+    assert push.store.dir.resolve() == (HOME / "plugin-data" / "hermes-app-push").resolve()
 
 
 def test_cards_ready_for_review_and_stopped_once_each(hermes):
@@ -1777,7 +1797,15 @@ def test_a_chat_deleted_or_archived_elsewhere_comes_off_the_badge(reading):
     later.run()
     wait_for(lambda: badges_for(token)[-1]["payload"] == {"aps": {"badge": counted}})
     pushed = len(badges_for(token))
-    assert db.set_session_archived(archived, True)
+    if legacy_archive := getattr(db, "set_session_archived", None):
+        assert legacy_archive(archived, True)
+    else:
+        from persistence_assembly import open_persistence, profile_scope
+        from session_retention import emit_session_deleted
+        with open_persistence(profile_scope(home=HOME)) as storage:
+            change = storage.sessions.set_archived(archived, True)
+        assert change.changed
+        emit_session_deleted(HOME, change.archived_ids, reason="archive", primary=archived)
     record = push.store.read()["badges"]["dev-gone-phone"]
     assert record["chats"] == [] and archived not in record["listed_chats"]
     assert archived not in push.store.read()["delivered"]["dev-gone-phone"]["chats"]

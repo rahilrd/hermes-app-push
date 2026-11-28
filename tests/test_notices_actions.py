@@ -171,24 +171,49 @@ def test_reply_with_buttons_keeps_reply_category(monkeypatch):
     assert req["payload"]["aps"]["category"] == "REPLY"
 
 
-def test_a_whatsapp_watch_report_reads_as_its_card_and_draft():
-    """27 Nov 2026: the push showed Watchman's hidden chat tag and dropped the draft (a code fence)."""
+def test_watchman_payload_is_active_redacted_and_sealed(monkeypatch):
+    monkeypatch.setattr(notices, "redact", lambda text: text.replace("raw-secret", "[redacted]"))
+    device, key = _device_and_key()
+    gateway = {"id": "inst_1", "name": "Home Server"}
+    report = ("<!-- wa: business:145@lid -->\n**Ada (Project group, business, 17:14)**: Is raw-secret printed?\n"
+              "```\nNo.\n\nHere is raw-secret.\n```\nSource: Test fixture")
+    notice, = notices.whatsapp_cards(report)
+    push = notices.apns_request(device, notice, gateway, open_count=0, resolved=[])
+    assert push["priority"] == 10
+    assert len(push["collapse_id"]) == 63 and push["collapse_id"].startswith("wa:")
+    raw = json.dumps(push)
+    assert not any(text in raw for text in ("Ada", "Project group", "145@lid", "raw-secret", "[redacted]", "Home Server"))
+    assert push["payload"]["aps"]["interruption-level"] == "active"
+    assert push["payload"]["aps"]["alert"] == {"title": "Draft ready", "body": "Open Hermes to see it."}
+    assert push["payload"]["aps"]["category"] == "DRAFT"
+    content = _unseal(key, push["payload"]["hermes"])
+    assert content["thread"] == "wa:business:145@lid"
+    assert content["whatsapp"] == {"card_id": notice.id, "account": "business", "jid": "145@lid",
+                                   "sender": "Ada", "chat": "Project group", "incoming": "Is [redacted] printed?",
+                                   "draft": "No.\n\nHere is [redacted]."}
 
-    report = ("<!-- wa: business:145@lid -->\n**Mum (Mum, business, 17:14)**: \"What r u saying\"\n\n"
-              "```\nSorry Mum.\nJust say 1 or 2.\n```\nSource: Mike chat")
-    notice = notices.task(job_id="5d59", name="WhatsApp watch", gateway_name="HQ", text=report, failed=False)
-    assert notice.title == "Watchman · draft ready"
-    assert notice.body == "Mum: What r u saying\nDraft: Sorry Mum. Just say 1 or 2."
-    other = notices.task(job_id="x", name="Project status", gateway_name="HQ", text="<!-- x -->\nAll good", failed=False)
-    assert other.body == "All good" and other.title == "Project status"
+
+def test_long_draft_never_offers_to_copy_an_excerpt(monkeypatch):
+    monkeypatch.setattr(notices, "redact", lambda text: text)
+    device, key = _device_and_key()
+    gateway = {"id": "inst_1", "name": "Home Server"}
+    long_draft = "你好🎈" * 1_000
+    notice, = notices.whatsapp_cards(f"<!-- wa: personal:2@lid -->\n**Ava**: Hi\nDraft: {long_draft}")
+    push = notices.apns_request(device, notice, gateway, open_count=0, resolved=[])
+    assert len(json.dumps(push["payload"]).encode()) <= notices.MAX_PAYLOAD
+    assert push["payload"]["aps"]["category"] == "DRAFT_NOTE"
+    sealed = _unseal(key, push["payload"]["hermes"])["whatsapp"]
+    assert sealed["draft_unavailable"] and "draft" not in sealed
+    assert notice.extra["whatsapp"]["draft"] == long_draft
 
 
-def test_a_whatsapp_watch_report_of_settled_cards_sends_no_alert():
-    """28 Nov 2026: a recheck that finds nothing waiting writes a "Settled:" card, and no alert goes."""
-    settled = "<!-- wa: business:1@g.us -->\n**Bhavana (ETID @ Pune Design, business, 00:16)**: Ok\nSettled: Aparna answered at 00:20"
-    assert notices.quiet_watch_report("WhatsApp watch", settled)
-    draft = ("<!-- wa: business:145@lid -->\n**Mum (Mum, business, 17:14)**: Hi\nSettled: done\n\n"
-             "<!-- wa: business:2@lid -->\n**Shafi (Shafi, business, 17:20)**: RA3?\n```\nSending today.\n```")
-    assert not notices.quiet_watch_report("WhatsApp watch", draft)
-    assert notices.whatsapp_watch_body(draft) == "Shafi: RA3?\nDraft: Sending today."
-    assert not notices.quiet_watch_report("Project status", settled)
+def test_settled_untagged_and_widget_cards_do_not_notify():
+    report = ("<!-- wa: business:1@g.us -->\n**Bea**: Thanks\nSettled: Answered.\n"
+              "<!-- wa: personal:2@lid -->\n**Mae**: Please transfer.\n"
+              '```widget\n{"type":"approval","money":true}\n```\n'
+              "**Kit** (business, 17:14): See you\n```\nBye\n```")
+    assert notices.whatsapp_cards(report) == []
+    other, = notices.cron_notices(job_id="x", name="Project status", gateway_name="HQ", text=report, failed=False)
+    assert other.kind == "task" and other.title == "Project status"
+    failed, = notices.cron_notices(job_id="x", name="WhatsApp watch", gateway_name="HQ", text="Failed", failed=True)
+    assert failed.kind == "task_failed"

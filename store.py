@@ -243,6 +243,22 @@ class Store:
 
     # -- open requests (the badge and withdrawals) ------------------------------------------------
 
+    def claim_draft(self, device_id: str, card_id: str) -> bool:
+        """Bot Chat and apppush may both deliver the same run, from different processes."""
+        now = time.time()
+        def claim(state: dict) -> bool:
+            recent = state.setdefault("draft_notices", {})
+            _keep_newest(recent, 4_096, now - 300)
+            key = f"{device_id}:{card_id}"
+            if key in recent:
+                return False
+            recent[key] = now
+            return True
+        return self.update(claim)
+
+    def release_draft(self, device_id: str, card_id: str) -> None:
+        self.update(lambda state: state.get("draft_notices", {}).pop(f"{device_id}:{card_id}", None))
+
     def open_request(self, request_id: str, info: dict) -> int:
         def change(state: dict) -> int:
             # The process that waits on it: when it's gone, so is the request.
