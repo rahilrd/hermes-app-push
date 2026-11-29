@@ -186,7 +186,7 @@ def test_register_status_and_bad_input(hermes):
     status = json.loads(handler('status {"device_id": "dev-status"}'))
     assert status["registered"] and status["relay_registered"] and status["gateway"]["name"] == "Test Mac"
     manifest = re.search(r"^version: (\S+)$", (PLUGIN_DIR / "plugin.yaml").read_text(), re.M).group(1)
-    assert status["version"] == manifest == "1.4.18"  # VERSION in core.py and plugin.yaml move together
+    assert status["version"] == manifest == "1.4.20"  # VERSION in core.py and plugin.yaml move together
     assert status["preferences"]["tasks"] == "all" and status["preferences"]["bots"] == "mentions"
     bad = json.loads(handler('register {"device_id": "x", "token": "zz"}'))
     assert bad["ok"] is False and "malformed" in bad["error"]
@@ -2312,3 +2312,228 @@ def test_an_approval_withdrawn_by_stop_comes_off(reading):
     assert result.get("cancelled")
     wait_for(lambda: _open_count(handler, "stopped-phone") == before)
     assert request_id not in push.store.read()["requests"]
+
+
+# -- one alert per event (docs/notifications.md §2, one alert) -----------------------------------------
+
+class _Capture:
+    """A push whose relay keeps what it was asked to send, instead of sending it."""
+
+    def __init__(self, core, tmp_path, monkeypatch):
+        self.push = core.Push(store=core.Store(tmp_path), later=Later())
+        self.sent: list[dict] = []
+        self.keys: dict = {}  # device name -> private key, to open what it was sent
+        monkeypatch.setattr(self.push.relay, "enqueue", lambda delivery: self.sent.append(delivery.request) or True)
+        monkeypatch.setattr(self.push.relay, "post", lambda request, *a, **k: self.sent.append(request) or {"status": 200})
+
+    def device(self, name, **prefs):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+        self.keys[name] = X25519PrivateKey.generate()
+        public = base64.b64encode(self.keys[name].public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode()
+        self.push.store.put_device(f"dev-{name}", {"token": os.urandom(32).hex(), "topic": "co.caffeinatedcode.hermes.dev",
+                                                   "environment": "development", "public_key": public,
+                                                   "preferences": prefs})
+        return f"dev-{name}"
+
+    def live_activity(self, device_id, session):
+        self.push.activity({"device_id": device_id, "token": os.urandom(40).hex(), "session_id": session,
+                            "activity_id": f"act-{device_id}"})
+
+    def audible(self) -> list[dict]:
+        """Pushes that make a sound or a banner: a notification or a Live Activity update with an alert."""
+        return [p for p in self.sent if p["payload"]["aps"].get("alert")]
+
+
+@pytest.fixture()
+def capture(copies, tmp_path, monkeypatch):
+    return _Capture(copies("app_push_one_alert"), tmp_path, monkeypatch)
+
+
+def _ask_approval(capture, session="20261130_one_alert", request_id="req-one-alert"):
+    capture.push.on_pre_approval_request(session_key=session, command="rm -rf ./build", description="deletes a folder",
+                                         surface="gateway", request_id=request_id, session_id=session)
+
+
+def test_an_approval_alerts_once_not_as_a_notification_and_a_live_activity(capture):
+    device = capture.device("one-alert")
+    capture.live_activity(device, "20261130_one_alert")
+    _ask_approval(capture)
+    assert len(capture.audible()) == 1
+    # The Live Activity still shows the question on the Lock Screen, silently.
+    activity = [p for p in capture.sent if p["push_type"] == "liveactivity" and p["payload"]["aps"]["content-state"]["phase"] == "needsYou"]
+    assert len(activity) == 1 and "alert" not in activity[0]["payload"]["aps"]
+
+
+def test_a_question_and_a_password_alert_once_too(capture):
+    device = capture.device("one-alert-q")
+    capture.live_activity(device, "20261130_q")
+    capture.push.on_human_input_request(kind="clarify", request_id="req-q", session_id="20261130_q", prompt="Which one?")
+    capture.push.on_human_input_request(kind="sudo", request_id="req-p", session_id="20261130_q", prompt="sudo password")
+    assert len(capture.audible()) == 2  # one each, never two each
+
+
+def test_a_live_activity_alert_follows_the_notification_preferences(capture):
+    device = capture.device("quiet-approvals", approvals=False, passwords=False)
+    capture.live_activity(device, "20261130_quiet")
+    _ask_approval(capture, "20261130_quiet", "req-quiet")
+    capture.push.on_human_input_request(kind="sudo", request_id="req-quiet-p", session_id="20261130_quiet", prompt="pw")
+    assert capture.audible() == []
+
+
+def test_a_request_held_for_the_screen_gets_no_lock_screen_alert(capture):
+    """The chat is on screen, so the notification waits for the person to leave: the Live Activity must not
+    sound meanwhile, or the request would alert again when the held notification goes."""
+    device = capture.device("on-screen")
+    capture.live_activity(device, "20261130_screen")
+    capture.push.presence({"device_id": device, "state": "foreground", "session_id": "20261130_screen"})
+    _ask_approval(capture, "20261130_screen", "req-screen")
+    assert capture.audible() == []
+
+
+def _routine_reply(capture, name="Nightly backup", session="20261130_routine_chat", turn="routine-turn"):
+    push = capture.push
+    push.on_pre_llm_call(session_id=session, turn_id=turn, platform="api_server",
+                         user_message=f'[Cronjob "{name}" output — scheduled job, not the user.]\n\nAll good.')
+    push.on_post_llm_call(turn_id=turn, assistant_response="The backup finished without problems.")
+    push.on_session_end(session_id=session, turn_id=turn, completed=True)
+
+
+def _direct_delivery(capture, name="Nightly backup"):
+    import asyncio
+    assert asyncio.run(capture.push.send_cron("all", f"Cronjob Response: {name}\n(job_id: job_77)\n-----\n\nAll good."))["success"]
+
+
+def _notifications(capture):
+    return [p for p in capture.audible() if p["push_type"] == "alert"]
+
+
+def test_a_routines_result_is_announced_once_when_cron_delivers_first(capture):
+    capture.device("routine-a")
+    _direct_delivery(capture)
+    _routine_reply(capture)
+    assert len(_notifications(capture)) == 1
+
+
+def test_a_routines_result_is_announced_once_when_the_bots_reply_comes_first(capture):
+    capture.device("routine-b")
+    _routine_reply(capture)
+    _direct_delivery(capture)
+    assert len(_notifications(capture)) == 1
+
+
+def test_a_routine_nobody_was_told_of_leaves_its_other_route_free_to_announce(capture):
+    """Cron's delivery reached no device (notifications for tasks are off), so nothing was announced: the reply
+    must not find the run claimed."""
+    capture.device("routine-off", tasks="off")
+    _direct_delivery(capture)
+    assert _notifications(capture) == []
+    capture.device("routine-on")  # a device that wants it appears before the Bot's reply
+    _routine_reply(capture)
+    assert len(_notifications(capture)) == 1
+
+
+def test_a_routine_that_runs_again_is_announced_again(capture):
+    capture.device("routine-again")
+    for _ in range(2):  # two runs of a job that delivers one way only
+        _direct_delivery(capture)
+    assert len(_notifications(capture)) == 2
+    _routine_reply(capture)  # the Bot's reply to the second run: still the same run
+    assert len(_notifications(capture)) == 2
+
+
+def test_one_bot_message_is_one_group_alert_even_with_a_pause_in_it(capture, monkeypatch):
+    core = sys.modules[type(capture.push).__module__]
+    monkeypatch.setattr(core, "ROOM_MESSAGE_SETTLE", 0.05)
+    capture.device("room-pause", bots="all")
+    room = "room-pause-0001"
+    hook = capture.push.on_room_member_activity
+    hook(room_id=room, member_id="ada", turn_id="turn-1", kind="message.delta", payload={"text": "Checking the build."})
+    wait_for(lambda: _notifications(capture))
+    time.sleep(0.2)  # the Bot paused mid-message (a tool call) for longer than the settle time
+    hook(room_id=room, member_id="ada", turn_id="turn-1", kind="message.delta", payload={"text": "It is green."})
+    wait_for(lambda: len(capture.sent) == 2)
+    first, answer = capture.sent
+    key = capture.keys["room-pause"]
+    # One alert, with a sound. The answer after the pause replaces it quietly, carrying the answer.
+    assert (first["payload"]["aps"]["interruption-level"], "sound" in first["payload"]["aps"]) == ("active", True)
+    assert (answer["payload"]["aps"]["interruption-level"], "sound" in answer["payload"]["aps"]) == ("passive", False)
+    assert first["collapse_id"] == answer["collapse_id"]
+    assert opened(key, first)["body"] == "Checking the build."
+    assert opened(key, answer)["body"] == "It is green."
+    time.sleep(0.3)
+    assert len(capture.sent) == 2
+    # Its next message is a new turn and alerts.
+    hook(room_id=room, member_id="ada", turn_id="turn-2", kind="message.delta", payload={"text": "Deploying now."})
+    wait_for(lambda: len(capture.sent) == 3)
+    assert capture.sent[2]["payload"]["aps"]["interruption-level"] == "active"
+    assert capture.sent[2]["collapse_id"] != first["collapse_id"]
+
+
+def test_a_second_flush_of_one_turn_never_alerts_again(capture, monkeypatch):
+    """The turn is marked alerted in the same step that takes its buffer, so whatever follows is a quiet update."""
+    core = sys.modules[type(capture.push).__module__]
+    monkeypatch.setattr(core, "ROOM_MESSAGE_SETTLE", 60)  # nothing flushes by itself
+    capture.device("room-flush", bots="all")
+    room, key = "room-flush-0001", ("room-flush-0001", "ada", "turn-1")
+    push = capture.push
+    push.on_room_member_activity(room_id=room, member_id="ada", turn_id="turn-1", kind="message.delta",
+                                 payload={"text": "Checking."})
+    push._flush_room(key)
+    assert key in push._room_alerted
+    push.on_room_member_activity(room_id=room, member_id="ada", turn_id="turn-1", kind="message.delta",
+                                 payload={"text": "Done."})
+    push._flush_room(key)
+    assert [p["payload"]["aps"]["interruption-level"] for p in capture.sent] == ["active", "passive"]
+
+
+def test_a_cron_delivery_that_reached_one_device_is_a_success(capture, monkeypatch):
+    import asyncio
+    capture.device("cron-ok")
+    capture.device("cron-bad")
+    calls = []
+
+    def post(request, *args, **kwargs):
+        calls.append(request)
+        if len(calls) == 2:
+            raise RuntimeError("relay down")
+        capture.sent.append(request)
+        return {"status": 200}
+
+    monkeypatch.setattr(capture.push.relay, "post", post)
+    delivery = "Cronjob Response: Backup\n(job_id: job_5)\n-----\n\nAll good."
+    answer = asyncio.run(capture.push.send_cron("all", delivery))
+    assert answer.get("success") and answer["devices"] == 1 and "error" not in answer
+    # None reached: Hermes hears the error.
+    monkeypatch.setattr(capture.push.relay, "post", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("relay down")))
+    again = asyncio.run(capture.push.send_cron("all", "Cronjob Response: Backup two\n(job_id: job_6)\n-----\n\nAll good."))
+    assert "error" in again
+
+
+# -- a short Apple outage is retried, not dropped (relay 503, #audit 10.16) ---------------------------------
+
+class _FakeClient:
+    def __init__(self, status_code, body):
+        self.response = types.SimpleNamespace(status_code=status_code, json=lambda: body)
+
+    def post(self, *args, **kwargs):
+        return self.response
+
+
+@pytest.mark.parametrize("http_status, apns", [(503, {"status": 503}), (429, {"status": 429}),
+                                               (200, {"status": 503, "reason": "ServiceUnavailable"}),
+                                               (200, {"status": 500, "reason": "InternalServerError"}),
+                                               (200, {"status": 429, "reason": "TooManyRequests"})])
+def test_a_transient_apple_error_is_raised_so_the_delivery_retries(copies, tmp_path, monkeypatch, http_status, apns):
+    """The deployed relay wraps Apple's 503 in a 200; the one built for this answers 503. Either way the sender
+    retries (Delivery._deliver), and a device Apple will never reach is answered, not retried."""
+    core = copies("app_push_transient")
+    push = core.Push(store=core.Store(tmp_path))
+    monkeypatch.setattr(push.relay, "ensure_installation", lambda client=None: "inst-1")
+    monkeypatch.setattr(push.store, "relay_secret", lambda: "secret")
+    relay_error = sys.modules[core.__name__.rpartition(".")[0] + ".relay"].RelayError
+    with pytest.raises(relay_error):
+        push.relay.post({"token": "ab" * 32}, _FakeClient(http_status, apns))
+    dead = push.relay.post({"token": "ab" * 32}, _FakeClient(200, {"status": 410, "reason": "Unregistered"}))
+    assert dead["status"] == 410 and dead["reason"] == "Unregistered"

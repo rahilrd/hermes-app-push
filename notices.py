@@ -574,12 +574,19 @@ def tidied(*, profile: str, who: str, gateway_name: str, run: str, merged: int, 
 
 
 def message(*, room_id: str, room: str, member_id: str, bot: str, gateway_name: str, text: str,
-            mention: bool) -> Notice:
+            mention: bool, turn: str = "", update: bool = False) -> Notice:
+    """A Bot's message in a room. ``turn`` is the Bot's turn: its notices share one place on the device.
+    ``update`` is the rest of a turn already announced (what the Bot said after a pause): it replaces
+    the first notice quietly, with no second alert."""
+    extra = {"room_id": room_id, "member_id": member_id, "bot": bot, "mention": mention}
+    if turn:
+        extra["turn"] = turn
+    if update:
+        extra["update"] = True
     return Notice(
         kind="message", id=f"msg-{short_hash(room_id + member_id + str(time.time()))}", thread=f"room:{room_id}",
         summary=room, title=bot or member_id, subtitle=room, body=first_lines(text, 3, 300, breaks=True),
-        hidden=f"New message on {gateway_name}",
-        extra={"room_id": room_id, "member_id": member_id, "bot": bot, "mention": mention})
+        hidden=f"New message on {gateway_name}", extra=extra)
 
 
 def clean_buttons(buttons: list[dict] | None) -> list[dict[str, Any]]:
@@ -639,6 +646,8 @@ def apns_request(device: dict, notice: Notice, gateway: dict, open_count: int, r
         level, fallback = "active", "Hermes wants to remember something"
     if notice.kind == "widget" and notice.extra.get("widget_type") != "approval":
         level, relevance = "active", 0.8  # a question or a form waits; only approvals are time sensitive
+    if notice.kind == "message" and notice.extra.get("update"):
+        level, relevance = "passive", 0.2  # the rest of a message already announced: no second sound or banner
     if opens_only(notice):
         # Answered on its card in the app, never from a banner: even the fallback notification (before
         # the app's extension runs) offers no Allow.
@@ -661,6 +670,10 @@ def apns_request(device: dict, notice: Notice, gateway: dict, open_count: int, r
         # the address that went into this handle.
         digest = hmac.new(device["public_key"].encode(), notice.thread.encode(), "sha256").hexdigest()
         request["collapse_id"] = "wa:" + digest[:60]
+    elif notice.kind == "message" and notice.extra.get("turn"):
+        # One place per Bot turn, so what it says after a pause replaces the first notice.
+        digest = hmac.new(device["public_key"].encode(), f"{notice.thread}|{notice.extra['turn']}".encode(), "sha256").hexdigest()
+        request["collapse_id"] = "msg:" + digest[:60]
     elif notice.request_id or notice.kind in ("reply", "task", "task_failed", "tidied", "action", *CARD_KINDS):
         request["collapse_id"] = (notice.request_id or notice.id)[:64]
     expiry = notice.expires_at or time.time() + 86_400

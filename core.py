@@ -15,14 +15,14 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Collection
 
 from . import crypto, hostinfo, notices
 from .relay import DEAD_TOKEN_REASONS, Delivery, Relay
 from .store import WAITING_KINDS, Store, recent_reads
 
 logger = logging.getLogger("hermes_app_push")
-VERSION = "1.4.19"
+VERSION = "1.4.20"
 
 DEFAULT_PREFERENCES = {
     "approvals": True,          # approvals and questions
@@ -86,6 +86,7 @@ class Push:
         self._activity_sent: dict[str, float] = {}  # activity id -> last working update
         self._activity_state: dict[str, dict] = {}  # session -> latest Live Activity state
         self._room_buffers: dict[tuple, dict] = {}
+        self._room_alerted: dict[tuple, float] = {}  # (room, member, turn) -> when its one alert went
         self._titles: dict[str, tuple[float, str]] = {}
 
     # -- identity -----------------------------------------------------------------------------------
@@ -338,16 +339,20 @@ class Push:
         return True
 
     def deliver(self, notice: notices.Notice, walked_away: set | None = None, news_at: float | None = None) -> int:
-        """Sends a notice to every device that wants it. ``news_at``: when a reply or a Bot's message landed.
+        """Sends a notice to every device that wants it; returns how many it was queued for."""
+        return len(self._deliver(notice, walked_away, news_at))
+
+    def _deliver(self, notice: notices.Notice, walked_away: set | None = None,
+                 news_at: float | None = None) -> list[str]:
+        """``deliver``, naming the devices. ``news_at``: when a reply or a Bot's message landed.
         Read on any device since, it's news the person has seen: it goes nowhere and counts nowhere (a room
         read on the Mac within the message's 5 s settle once left a count on the phone)."""
         state = self.store.read()
         if news_at is not None and _read_since(state, notice, news_at):
-            return 0
+            return []
         resolved = [rid for rid, _ in state["resolved"]]
         read = recent_reads(state)
-        sent = 0
-        tracked = []  # devices sent a reply or Bot message: a read elsewhere clears it there
+        tracked = []  # devices sent this notice: a read elsewhere clears a reply or Bot message there
         for device_id, device in state["devices"].items():
             wanted = self._wants(device_id, device, notice, walked_away)
             # Hermes waits on this one: if only the screen held it back, keep it for when the person leaves.
@@ -384,13 +389,12 @@ class Push:
                 if draft:
                     self.store.release_draft(device_id, notice.id)
                 continue
-            sent += 1
             tracked.append(device_id)
         self._delivered(notice, tracked)
         if notice.request_id and tracked:
             with contextlib.suppress(Exception):
                 self.store.note_shown(tracked)
-        return sent
+        return tracked
 
     def _delivered(self, notice: notices.Notice, device_ids: list[str]) -> None:
         """Remembers which chat or room these devices were just notified about, and counts it unread on
@@ -478,8 +482,11 @@ class Push:
 
     # -- Live Activities ---------------------------------------------------------------------------------
 
-    def _activity(self, session_key: str, state: dict, *, event: str = "update", alert: bool = False,
-                  force: bool = False) -> None:
+    def _activity(self, session_key: str, state: dict, *, event: str = "update", alert: notices.Notice | None = None,
+                  notified: Collection[str] = (), force: bool = False) -> None:
+        """``alert``: the request this update shows. A request makes one sound: its notification's. The Live
+        Activity sounds only for a device that wants the request (the same preferences and screen rules as the
+        notification) and was not sent the notification (``notified``)."""
         if not session_key:
             return
         self._activity_state[session_key] = state
@@ -495,8 +502,9 @@ class Push:
             if not force and now - self._activity_sent.get(key, 0) < ACTIVITY_MIN_INTERVAL:
                 continue
             self._activity_sent[key] = now
+            sound = alert is not None and device_id not in notified and self._wants(device_id, device, alert)
             request = notices.activity_request(device, activity, {**state, "gateway": self.gateway_name()},
-                                               event=event, alert=alert)
+                                               event=event, alert=sound)
             self.relay.enqueue(Delivery(device_id, request, label="kind=activity"))
             if event == "end":
                 self.store.set_activity(device_id, None)
@@ -518,6 +526,7 @@ class Push:
         with self._lock:
             self._turns[turn_id] = {"session": session_id, "start": time.time(), "text": "", "reports": reports,
                                     "watching": watching, "profile": profile, "origin": _origin(user_message),
+                                    "routine": _routine_name(user_message),
                                     "watch_delivery": watch_output is not None}
             self._active_sessions[session_id] = self._active_sessions.get(session_id, 0) + 1
         if watch_output is not None:
@@ -579,7 +588,13 @@ class Push:
             if turn.get("origin") in ("routine", "bot"):
                 notice.extra["origin"] = turn["origin"]
                 notice.extra["mention"] = self._mentions(turn["text"])
-            self.deliver(notice, walked_away=turn.get("watching"), news_at=turn.get("answered_at") or turn["start"])
+            # The routine's own result may have announced already, straight from cron: one announcement a run.
+            routine = _routine_key(turn.get("routine")) if turn.get("origin") == "routine" else ""
+            if routine and not self.store.claim_routine(routine, "reply"):
+                return
+            sent = self.deliver(notice, walked_away=turn.get("watching"), news_at=turn.get("answered_at") or turn["start"])
+            if routine and not sent:
+                self.store.release_routine(routine, "reply")
 
     def _close_waits(self, session: str) -> None:
         """The chat's last running turn ended, however it ended: nothing in it waits on the person any more, so a
@@ -713,14 +728,14 @@ class Push:
         notice.extra["answerable"] = answer is not None
         self.store.open_request(request_id, {"kind": "approval", "session": chat_session, "key": session_key,
                                              "expires_at": expires_at})
-        self.deliver(notice)
+        notified = self._deliver(notice)
         # A flagged command's or a card fill's Live Activity carries no request id, so it shows no Allow on
         # the Lock Screen.
         open_only = notices.opens_only(notice)
         self._activity(chat_session, {**(self._activity_state.get(chat_session) or {}), "phase": "needsYou",
                                       "command": notice.extra["command"], "request_id": None if open_only else request_id,
                                       "expires_at": expires_at, "title": chat, "answer": answer},
-                       alert=True, force=True)
+                       alert=notice, notified=notified, force=True)
 
     def on_post_approval_response(self, session_key: str = "", session_id: str = "", **_: Any) -> None:
         tracked = [rid for rid, r in self.store.open_requests().items()
@@ -767,9 +782,10 @@ class Push:
             step = "Needs a password"
         self.store.open_request(request_id, {"kind": notice.kind, "session": session, "key": session_key or session,
                                              "expires_at": expires_at})
-        self.deliver(notice)
+        notified = self._deliver(notice)
         self._activity(session, {**(self._activity_state.get(session) or {}), "phase": "needsYou",
-                                 "question": step, "request_id": request_id, "title": chat}, alert=True, force=True)
+                                 "question": step, "request_id": request_id, "title": chat},
+                       alert=notice, notified=notified, force=True)
 
     def on_human_input_resolved(self, kind: str = "", request_id: str = "", session_id: str = "",
                                 session_key: str = "", **_: Any) -> None:
@@ -790,6 +806,8 @@ class Push:
         text = str((payload or {}).get("text") or (payload or {}).get("delta") or "")
         key = (room_id, member_id, turn_id)
         with self._lock:
+            # A pause mid-message (a tool call) splits it: what comes after is collected too, and goes as a
+            # quiet update of the one alert (``_flush_room``).
             buffer = self._room_buffers.setdefault(key, {"text": "", "timer": None})
             # Notices read a room message's opening lines: the rest isn't kept (F28).
             buffer["text"] = (buffer["text"] + text)[:notices.MAX_PLAIN]
@@ -801,15 +819,25 @@ class Push:
             buffer["timer"].start()
 
     def _flush_room(self, key: tuple) -> None:
+        room_id, member_id, turn_id = key
+        update = False
         with self._lock:
             buffer = self._room_buffers.pop(key, None)
-        if not buffer or not buffer["text"].strip():
-            return
-        room_id, member_id, _turn = key
+            if not buffer or not buffer["text"].strip():
+                return
+            if turn_id:
+                # ponytail: without a turn id messages can't be told apart, so each quiet spell alerts as before.
+                # A day's memory is plenty: a turn's deltas end within minutes. Marked in the same step as the
+                # buffer is taken, so text arriving meanwhile cannot start a second alert.
+                now = time.time()
+                self._room_alerted = {k: at for k, at in self._room_alerted.items() if now - at < 86_400}
+                update = key in self._room_alerted
+                self._room_alerted[key] = now
         room_name, bot = _room_names(room_id, member_id)
         self.deliver(notices.message(room_id=room_id, room=room_name, member_id=member_id, bot=bot,
                                      gateway_name=self.gateway_name(), text=buffer["text"],
-                                     mention=self._mentions(buffer["text"])), news_at=buffer.get("at"))
+                                     mention=self._mentions(buffer["text"]), turn=turn_id, update=update),
+                     news_at=buffer.get("at"))
 
     def _mentions(self, text: str) -> bool:
         """Whether ``text`` @mentions the person (any device's ``mention_names``) or everyone."""
@@ -984,6 +1012,11 @@ class Push:
         error = None
         read = recent_reads(state)
         for notice in batch:
+            # A routine's result also comes as the Bot's reply to its Bot Chat delivery: one announcement a run.
+            routine = _routine_key(name) if notice.kind in ("task", "task_failed") else ""
+            if routine and not self.store.claim_routine(routine, "direct"):
+                continue
+            reached = False
             for device_id, device in state["devices"].items():
                 if not self._wants(device_id, device, notice):
                     continue
@@ -1002,10 +1035,17 @@ class Push:
                 if draft and result.get("status") != 200:
                     self.store.release_draft(device_id, notice.id)
                 sent.add(device_id)
+                reached = reached or result.get("status") == 200
+            if routine and not reached:
+                self.store.release_routine(routine, "direct")
         logger.info("app push: cron delivery job=%s cards=%d devices=%d%s", job_id or "?", len(batch), len(sent),
                     f" error={type(error).__name__}" if error else "")
-        if error:
+        if error and not sent:
             return {"error": f"app push: {error}"}
+        if error:
+            # Hermes may report or requeue an error: a delivery some device got is not one.
+            logger.warning("app push: cron delivery job=%s reached %d device(s); another failed: %s",
+                           job_id or "?", len(sent), type(error).__name__)
         return {"success": True, "message_id": batch[0].id if batch else "", "devices": len(sent)}
 
     # -- helpers for hooks -----------------------------------------------------------------------------------
@@ -1123,6 +1163,25 @@ def _origin(user_message: Any) -> str:
     if text.startswith("Pulse delivery check ") or (text.startswith("Pulse report ") and "found nothing worth bringing up" in text):
         return "quiet"
     return "person"
+
+
+_ROUTINE = re.compile(r'^\[Cronjob "(?P<name>.+?)" output')
+
+
+def _routine_name(user_message: Any) -> str:
+    """The job a routine's Bot Chat turn is about (``[Cronjob "name" output ...]``), "" for any other turn."""
+    text = user_message
+    if isinstance(text, list):
+        text = next((part.get("text") for part in text if isinstance(part, dict) and part.get("text")), "")
+    match = _ROUTINE.match(str(text or "").lstrip())
+    return match["name"].strip() if match else ""
+
+
+def _routine_key(name: Any) -> str:
+    """What both routes of one routine result share: Hermes puts the job's name in the Bot's turn and in the
+    direct delivery, but no run id in either. "" (never claimed) when a route gives no name."""
+    name = str(name or "").strip().lower()
+    return f"routine-{notices.short_hash(name)}" if name else ""
 
 
 def _profile() -> str:

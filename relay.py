@@ -30,6 +30,8 @@ logger = logging.getLogger("hermes_app_push")
 DEFAULT_RELAY = "https://push.hermesapp.dev"
 CLIENT = "hermes-app-push/1.0"
 # APNs reasons that mean the token will never work again: forget the device.
+# Apple answers that clear on their own: the sender sends again. A relay from before 1.4.20 wraps them in a 200.
+TRANSIENT_APNS_STATUSES = {429, 500, 503}
 DEAD_TOKEN_REASONS = {"BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic", "ExpiredToken"}
 
 
@@ -117,6 +119,8 @@ class Relay:
                 logger.info("app push: sent %s relay HTTP %s apns %s", label or "kind=?", response.status_code,
                             body.get("status", response.status_code))
                 body.setdefault("status", response.status_code)
+                if body["status"] in TRANSIENT_APNS_STATUSES:
+                    raise RelayError(f"APNs {body['status']}")
                 return body
             raise RelayError("relay refused this installation")
         finally:

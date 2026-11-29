@@ -54,6 +54,7 @@ SYNC_MIN_INTERVAL = 60
 # front (at most CLEARED_MAX of each), at most every READ_MIN_INTERVAL, and only for what it was sent: the
 # newest DELIVERED_MAX chats and rooms per device are remembered for that.
 READ_TTL = 6 * 3600
+ROUTINE_TWIN_SECONDS = 3600  # how long a routine result waits for its other route (cron direct, Bot reply)
 READ_MEMORY = 200
 NOTICE_READS = 12
 READ_MIN_INTERVAL = 30
@@ -260,6 +261,33 @@ class Store:
 
     def release_draft(self, device_id: str, card_id: str) -> None:
         self.update(lambda state: state.get("draft_notices", {}).pop(f"{device_id}:{card_id}", None))
+
+    def claim_routine(self, key: str, route: str) -> bool:
+        """One announcement per routine result. A routine's output reaches the app twice: straight from cron
+        (``direct``) and as the Bot's reply to its Bot Chat delivery (``reply``). Hermes names the run in
+        neither the Bot's turn nor its reply, so the job's name stands for it: the first route to arrive
+        claims, and the other route, arriving within ``ROUTINE_TWIN_SECONDS``, finds it claimed and stays
+        quiet. The same route arriving again is a new run and announces again."""
+        now = time.time()
+        def claim(state: dict) -> bool:
+            marks = state.setdefault("routine_runs", {})
+            for stale in [k for k, m in marks.items() if now - m["at"] >= ROUTINE_TWIN_SECONDS]:
+                del marks[stale]
+            mark = marks.get(key)
+            if mark and mark["route"] != route and now - mark["at"] < ROUTINE_TWIN_SECONDS:
+                del marks[key]  # the twin: one announcement covers the pair
+                return False
+            marks[key] = {"route": route, "at": now}
+            return True
+        return self.update(claim)
+
+    def release_routine(self, key: str, route: str) -> None:
+        """Nothing was announced after all (no device wanted it, or the send failed): the twin may announce."""
+        def release(state: dict) -> None:
+            marks = state.get("routine_runs", {})
+            if (marks.get(key) or {}).get("route") == route:
+                del marks[key]
+        self.update(release)
 
     def open_request(self, request_id: str, info: dict) -> int:
         def change(state: dict) -> int:
