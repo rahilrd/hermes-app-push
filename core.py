@@ -22,7 +22,7 @@ from .relay import DEAD_TOKEN_REASONS, Delivery, Relay
 from .store import WAITING_KINDS, Store, recent_reads
 
 logger = logging.getLogger("hermes_app_push")
-VERSION = "1.4.15"
+VERSION = "1.4.16"
 
 DEFAULT_PREFERENCES = {
     "approvals": True,          # approvals and questions
@@ -988,7 +988,7 @@ class Push:
                     continue
                 try:
                     request = notices.apns_request(device, notice, self.gateway(), len(state["requests"]), [], read)
-                    result = await asyncio.to_thread(self.relay.post, request)
+                    result = await asyncio.to_thread(self.relay.post, request, None, f"kind={notice.kind} id={notice.id}")
                 except Exception as exc:
                     if draft:
                         self.store.release_draft(device_id, notice.id)
@@ -998,6 +998,8 @@ class Push:
                 if draft and result.get("status") != 200:
                     self.store.release_draft(device_id, notice.id)
                 sent.add(device_id)
+        logger.info("app push: cron delivery job=%s cards=%d devices=%d%s", job_id or "?", len(batch), len(sent),
+                    f" error={type(error).__name__}" if error else "")
         if error:
             return {"error": f"app push: {error}"}
         return {"success": True, "message_id": batch[0].id if batch else "", "devices": len(sent)}

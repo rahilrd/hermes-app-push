@@ -186,7 +186,7 @@ def test_register_status_and_bad_input(hermes):
     status = json.loads(handler('status {"device_id": "dev-status"}'))
     assert status["registered"] and status["relay_registered"] and status["gateway"]["name"] == "Test Mac"
     manifest = re.search(r"^version: (\S+)$", (PLUGIN_DIR / "plugin.yaml").read_text(), re.M).group(1)
-    assert status["version"] == manifest == "1.4.15"  # VERSION in core.py and plugin.yaml move together
+    assert status["version"] == manifest == "1.4.16"  # VERSION in core.py and plugin.yaml move together
     assert status["preferences"]["tasks"] == "all" and status["preferences"]["bots"] == "mentions"
     bad = json.loads(handler('register {"device_id": "x", "token": "zz"}'))
     assert bad["ok"] is False and "malformed" in bad["error"]
@@ -472,6 +472,9 @@ def test_watchman_bot_chat_and_apppush_deliver_each_card_once(hermes, monkeypatc
     assert len(pushes_for(token, "alert")) == 3
     assert newer["collapse_id"] == alerts[0]["collapse_id"]
     assert opened(key, newer)["whatsapp"]["card_id"] != first["whatsapp"]["card_id"]
+    # The apppush path of Watchman's cron job logs each delivery and labels its cards (29 Nov 2026).
+    runs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("app push: cron delivery job=watch cards=2")]
+    assert len(runs) == 2 and any("app push: sent kind=draft id=wa-" in r.getMessage() for r in caplog.records)
 
 
 def test_cron_delivery_and_dead_tokens(hermes):
