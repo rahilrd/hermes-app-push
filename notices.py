@@ -16,7 +16,7 @@ import hmac
 import json
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -81,6 +81,8 @@ class Notice:
     request_id: str = ""       # what an answer (approval.respond / clarify) targets
     expires_at: float | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    # One WhatsApp message, however often Watchman re-cards it: a Watchman alert is sent once per key.
+    alert_key: str = ""
 
     @property
     def category(self) -> str:
@@ -368,9 +370,46 @@ def watch_bot_output(message: str) -> str | None:
     return message[match.end():] if match and is_watch_job(match[1]) else None
 
 
-def whatsapp_cards(text: str) -> list[Notice]:
+# A Watchman alert is for news: a message older than this is drafted but never alerted (Rahil,
+# 29 Nov 2026: rechecks re-alerted 80-hour-old messages).
+ALERT_MAX_AGE = 12 * 3600
+
+_CLOCK = re.compile(r"\b(\d{1,2})[:.](\d{2})\s*([ap])?\.?m?\b", re.I)
+_DAY = re.compile(r"\b(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?(?:\s+(\d{4}))?\b", re.I)
+_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+
+def message_time(label: str, now: datetime) -> datetime | None:
+    """When a card's message came, from its header ("Mital (Personal, 26 Nov, 1:31 pm)"), in now's
+    time zone. A time alone is the latest such time at or before now, as the app reads it
+    (`WhatsAppCard.sentAt`). None when the header gives no time."""
+    details = label.partition(" (")[2]
+    clock = _CLOCK.search(details)
+    if not clock:
+        return None
+    hour, minute = int(clock[1]), int(clock[2])
+    if clock[3]:
+        hour = hour % 12 + (12 if clock[3].lower() == "p" else 0)
+    if hour > 23 or minute > 59:
+        return None
+    if day := _DAY.search(details):
+        year = int(day[3]) if day[3] else now.year
+        try:
+            sent = now.replace(year=year, month=_MONTHS.index(day[2][:3].lower()) + 1, day=int(day[1]),
+                               hour=hour, minute=minute, second=0, microsecond=0)
+        except ValueError:
+            return None
+        # "31 Dec" read on 1 January is last year's.
+        return sent.replace(year=year - 1) if not day[3] and sent - now > timedelta(days=1) else sent
+    sent = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    return sent - timedelta(days=1) if sent > now + timedelta(minutes=5) else sent
+
+
+def whatsapp_cards(text: str, now: datetime | None = None) -> list[Notice]:
     """Tagged Watchman cards (docs/tasks.md §8). Read line by line so tags inside drafts and
-    fenced widget payloads can't be mistaken for more cards."""
+    fenced widget payloads can't be mistaken for more cards. A card about a message older than
+    ALERT_MAX_AGE is left out: it is in the app, but it isn't news."""
+    now = (now or datetime.now()).astimezone()
     cards: list[Notice] = []
     tag: tuple[str, str] | None = None
     header: tuple[str, str, str, str] | None = None
@@ -389,7 +428,13 @@ def whatsapp_cards(text: str) -> list[Notice]:
             return
         account, jid = tag
         thread = f"wa:{account}:{jid}"
+        sent = message_time(label, now)
+        if sent and (now - sent).total_seconds() > ALERT_MAX_AGE:
+            return
         card_id = "wa-" + short_hash(json.dumps([thread, label, incoming, draft, need], ensure_ascii=False))
+        # The message, not the draft: a reworded draft or a recheck of the same message is no new alert.
+        message = sent.isoformat(timespec="minutes") if sent else [label, incoming]
+        alert_key = "wa-" + short_hash(json.dumps([thread, message], ensure_ascii=False))
         fields = {"card_id": card_id, "account": account, "jid": jid, "sender": clip(redact(sender), 100),
                   "chat": clip(redact(chat), 140), "incoming": cut(redact(incoming), MAX_BODY)}
         if draft and (safe_draft := redact(draft)):
@@ -398,7 +443,8 @@ def whatsapp_cards(text: str) -> list[Notice]:
             fields["draft_unavailable"] = True
         if need is not None:
             fields["needs_you"] = clip(redact(need), MAX_BODY)
-        cards.append(Notice(kind="draft", id=card_id, thread=thread, title="", body="", extra={"whatsapp": fields}))
+        cards.append(Notice(kind="draft", id=card_id, thread=thread, title="", body="", extra={"whatsapp": fields},
+                            alert_key=alert_key))
 
     for raw in text.split("\n"):
         raw = raw.removesuffix("\r")

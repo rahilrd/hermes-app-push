@@ -244,11 +244,13 @@ class Store:
     # -- open requests (the badge and withdrawals) ------------------------------------------------
 
     def claim_draft(self, device_id: str, card_id: str) -> bool:
-        """Bot Chat and apppush may both deliver the same run, from different processes."""
+        """One Watchman alert per message and device, kept 14 days: Bot Chat and apppush may both
+        deliver the same run, and rechecks re-card the same message (Rahil, 29 Nov 2026: one
+        message alerted six times when it was kept five minutes)."""
         now = time.time()
         def claim(state: dict) -> bool:
             recent = state.setdefault("draft_notices", {})
-            _keep_newest(recent, 4_096, now - 300)
+            _keep_newest(recent, 20_000, now - 14 * 86_400)
             key = f"{device_id}:{card_id}"
             if key in recent:
                 return False

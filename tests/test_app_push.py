@@ -422,6 +422,12 @@ def test_live_activity_updates(hermes):
     assert end["payload"]["aps"]["content-state"]["phase"] == "done" and "dismissal-date" in end["payload"]["aps"]
 
 
+def _minutes_ago(minutes: int) -> str:
+    """A card header's clock time a few minutes back, so the card is news (`notices.ALERT_MAX_AGE`)."""
+    import datetime
+    return (datetime.datetime.now() - datetime.timedelta(minutes=minutes)).strftime("%H:%M")
+
+
 def test_watchman_bot_chat_and_apppush_deliver_each_card_once(hermes, monkeypatch, caplog):
     import asyncio
     import logging
@@ -435,11 +441,11 @@ def test_watchman_bot_chat_and_apppush_deliver_each_card_once(hermes, monkeypatc
     push = sys.modules[handler.__module__]._instance()
     monkeypatch.setattr(profiles, "get_active_profile_name", lambda: "watchman")
     report = (
-        "<!-- wa: business:123@g.us -->\n**Ada (Site team, business, 17:14)**: Is the gate open?\n"
+        f"<!-- wa: business:123@g.us -->\n**Ada (Site team, business, {_minutes_ago(3)})**: Is the gate open?\n"
         "Draft:\n```\nYes.\n\nUse the side gate.\n```\n"
-        "<!-- wa: personal:456@lid -->\n**Ben** (personal, 17:15): What time?\n"
+        f"<!-- wa: personal:456@lid -->\n**Ben** (personal, {_minutes_ago(2)}): What time?\n"
         "Needs you: Confirm the time.\n"
-        "<!-- wa: personal:789@lid -->\n**Cam (personal, 17:16):** Thanks\nSettled: Already answered."
+        f"<!-- wa: personal:789@lid -->\n**Cam (personal, {_minutes_ago(1)}):** Thanks\nSettled: Already answered."
     )
     session = "20261128_watchman"
     turn = dict(session_id=session, turn_id="watch-run-one")
@@ -466,12 +472,10 @@ def test_watchman_bot_chat_and_apppush_deliver_each_card_once(hermes, monkeypatc
     assert asyncio.run(push.send_cron("all", delivery))["success"]
     assert pushes_for(token, "alert") == alerts  # both delivery targets are configured
 
+    # A reworded draft for the same message is no new alert: one alert per message (Rahil, 29 Nov 2026).
     delivery = delivery.replace("Yes.", "Yes, until 5.")
     asyncio.run(push.send_cron("all", delivery))
-    newer = pushes_for(token, "alert")[-1]
-    assert len(pushes_for(token, "alert")) == 3
-    assert newer["collapse_id"] == alerts[0]["collapse_id"]
-    assert opened(key, newer)["whatsapp"]["card_id"] != first["whatsapp"]["card_id"]
+    assert pushes_for(token, "alert") == alerts
     # The apppush path of Watchman's cron job logs each delivery and labels its cards (29 Nov 2026).
     runs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("app push: cron delivery job=watch cards=2")]
     assert len(runs) == 2 and any("app push: sent kind=draft id=wa-" in r.getMessage() for r in caplog.records)
@@ -488,7 +492,8 @@ def test_a_live_watchman_delivery_without_its_wrapper_still_makes_cards(hermes, 
     home = _core_module()._profile_homes()[0][1]
     (home / "cron").mkdir(parents=True, exist_ok=True)
     (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{"id": "livejob1", "name": "WhatsApp watch 3"}]}))
-    report = "<!-- wa: business:55@g.us -->\n**Dee (Site, business, 09:10)**: Gate?\nDraft:\n```\nOpen at 9.\n```"
+    # A message from a few minutes ago: older ones are never alerted.
+    report = f"<!-- wa: business:55@g.us -->\n**Dee (Site, business, {_minutes_ago(3)})**: Gate?\nDraft:\n```\nOpen at 9.\n```"
     before = len(pushes_for(token, "alert"))
     assert asyncio.run(push.send_cron("all", report, "livejob1"))["success"]
     new = pushes_for(token, "alert")[before:]

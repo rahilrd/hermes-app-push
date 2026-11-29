@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+from datetime import datetime
 import sys
 import types
 from pathlib import Path
@@ -177,7 +178,7 @@ def test_watchman_payload_is_active_redacted_and_sealed(monkeypatch):
     gateway = {"id": "inst_1", "name": "Home Server"}
     report = ("<!-- wa: business:145@lid -->\n**Ada (Project group, business, 17:14)**: Is raw-secret printed?\n"
               "```\nNo.\n\nHere is raw-secret.\n```\nSource: Test fixture")
-    notice, = notices.whatsapp_cards(report)
+    notice, = notices.whatsapp_cards(report, now=_AT)
     push = notices.apns_request(device, notice, gateway, open_count=0, resolved=[])
     assert push["priority"] == 10
     assert len(push["collapse_id"]) == 63 and push["collapse_id"].startswith("wa:")
@@ -212,8 +213,36 @@ def test_settled_untagged_and_widget_cards_do_not_notify():
               "<!-- wa: personal:2@lid -->\n**Mae**: Please transfer.\n"
               '```widget\n{"type":"approval","money":true}\n```\n'
               "**Kit** (business, 17:14): See you\n```\nBye\n```")
-    assert notices.whatsapp_cards(report) == []
+    assert notices.whatsapp_cards(report, now=_AT) == []
     other, = notices.cron_notices(job_id="x", name="Project status", gateway_name="HQ", text=report, failed=False)
     assert other.kind == "task" and other.title == "Project status"
     failed, = notices.cron_notices(job_id="x", name="WhatsApp watch", gateway_name="HQ", text="Failed", failed=True)
     assert failed.kind == "task_failed"
+
+
+_AT = datetime(2026, 11, 29, 21, 0).astimezone()
+
+
+def test_watchman_message_time_reads_the_header():
+    at = _AT
+    assert notices.message_time("Mital (Personal, 26 Nov, 1:31 pm)", at) == at.replace(day=26, hour=13, minute=31, second=0, microsecond=0)
+    assert notices.message_time("Ada (Project group, business, 17:14)", at) == at.replace(hour=17, minute=14, second=0, microsecond=0)
+    # A time alone later than now is yesterday's.
+    assert notices.message_time("Bo (business, 11:50 pm)", at) == at.replace(day=28, hour=23, minute=50, second=0, microsecond=0)
+    assert notices.message_time("Cy (business, 31 Dec 2025, 9:05 am)", at).year == 2025
+    assert notices.message_time("Di (personal)", at) is None
+    new_year = datetime(2027, 1, 1, 9, 0).astimezone()
+    assert notices.message_time("Ed (business, 31 Dec, 11:00 pm)", new_year).year == 2026
+
+
+def test_watchman_alerts_once_per_message_and_never_for_old_ones():
+    card = "<!-- wa: personal:150@lid -->\n**Mital (Personal, {when})**: I need to talk\nDraft: {draft}"
+    first, = notices.whatsapp_cards(card.format(when="29 Nov, 8:40 pm", draft="Calling you now."), now=_AT)
+    reworded, = notices.whatsapp_cards(card.format(when="29 Nov, 8:40 pm", draft="I'll call you shortly."), now=_AT)
+    assert first.id != reworded.id and first.alert_key == reworded.alert_key
+    other, = notices.whatsapp_cards(card.format(when="29 Nov, 8:45 pm", draft="Calling you now."), now=_AT)
+    assert other.alert_key != first.alert_key
+    # 80 hours old, as Mital's was on 29 Nov 2026: drafted, never alerted.
+    assert notices.whatsapp_cards(card.format(when="26 Nov, 1:31 pm", draft="Sorry I missed you."), now=_AT) == []
+    assert len(notices.whatsapp_cards(card.format(when="29 Nov, 9:05 am", draft="Hi"), now=_AT)) == 1
+    assert notices.whatsapp_cards(card.format(when="29 Nov, 8:59 am", draft="Hi"), now=_AT) == []

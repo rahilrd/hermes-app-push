@@ -22,7 +22,7 @@ from .relay import DEAD_TOKEN_REASONS, Delivery, Relay
 from .store import WAITING_KINDS, Store, recent_reads
 
 logger = logging.getLogger("hermes_app_push")
-VERSION = "1.4.18"
+VERSION = "1.4.19"
 
 DEFAULT_PREFERENCES = {
     "approvals": True,          # approvals and questions
@@ -366,7 +366,7 @@ class Push:
                                   .setdefault(d, {}).__setitem__(notice.request_id, {"request": r, "chats": c}))
                 continue
             draft = notice.kind == "draft"
-            if draft and not self.store.claim_draft(device_id, notice.id):
+            if draft and not self.store.claim_draft(device_id, notice.alert_key or notice.id):
                 continue
             if draft:
                 def _draft_done(result, d=device_id, nid=notice.id):
@@ -988,7 +988,7 @@ class Push:
                 if not self._wants(device_id, device, notice):
                     continue
                 draft = notice.kind == "draft"
-                if draft and not self.store.claim_draft(device_id, notice.id):
+                if draft and not self.store.claim_draft(device_id, notice.alert_key or notice.id):
                     continue
                 try:
                     request = notices.apns_request(device, notice, self.gateway(), len(state["requests"]), [], read)
