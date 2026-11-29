@@ -103,7 +103,7 @@ def _register_platform(ctx) -> None:
             return None
 
         async def send(self, chat_id, content, reply_to=None, metadata=None):
-            result = await _instance().send_cron(chat_id, content)
+            result = await _instance().send_cron(chat_id, content, str((metadata or {}).get("job_id") or ""))
             if result.get("success"):
                 return SendResult(success=True, message_id=result.get("message_id"))
             return SendResult(success=False, error=result.get("error"))

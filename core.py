@@ -22,7 +22,7 @@ from .relay import DEAD_TOKEN_REASONS, Delivery, Relay
 from .store import WAITING_KINDS, Store, recent_reads
 
 logger = logging.getLogger("hermes_app_push")
-VERSION = "1.4.17"
+VERSION = "1.4.18"
 
 DEFAULT_PREFERENCES = {
     "approvals": True,          # approvals and questions
@@ -964,14 +964,18 @@ class Push:
 
     # -- cron delivery -------------------------------------------------------------------------------------
 
-    async def send_cron(self, chat_id: str, message: str) -> dict:
-        """``deliver: apppush`` (or ``apppush:fail`` as a job's ``failure_deliver``) lands here."""
-        name, job_id, text = _parse_cron(message)
+    async def send_cron(self, chat_id: str, message: str, job_id: str = "") -> dict:
+        """``deliver: apppush`` (or ``apppush:fail`` as a job's ``failure_deliver``) lands here. ``job_id`` is the
+        one Hermes puts in a live delivery's metadata: the gateway delivers from its own queue, outside the run,
+        and a job that isn't wrapped (Watchman's) arrives with neither a name nor an execution."""
+        name, parsed_id, text = _parse_cron(message)
+        job_id = parsed_id or job_id
         with contextlib.suppress(Exception):
             from cron.execution_identity import current_cron_execution
             execution = current_cron_execution()
             name = name or getattr(execution, "job_name", "") or ""
             job_id = job_id or getattr(execution, "job_id", "") or ""
+        name = name or _cron_job_name(job_id)
         failed = str(chat_id or "").lower() in ("fail", "failed", "failure", "failures")
         batch = notices.cron_notices(job_id=job_id, name=name or "Scheduled task", gateway_name=self.gateway_name(),
                                     text=text, failed=failed)
@@ -1368,6 +1372,16 @@ def _profile_homes() -> list[tuple[str, Path]]:
         return [(p.name, Path(p.path)) for p in list_profiles(lazy_skill_count=True)]
     from hermes_constants import get_hermes_home
     return [("default", get_hermes_home())]
+
+
+def _cron_job_name(job_id: str) -> str:
+    """A cron job's name from the jobs files of every profile ("" when it can't be found)."""
+    if job_id:
+        for _, home in _profile_homes():
+            with contextlib.suppress(Exception):
+                jobs = json.loads((home / "cron" / "jobs.json").read_text(encoding="utf-8")).get("jobs") or []
+                return next(str(j.get("name") or "") for j in jobs if j.get("id") == job_id)
+    return ""
 
 
 def _tidy_counts(report: dict) -> tuple[int, int, int]:

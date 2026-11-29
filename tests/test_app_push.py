@@ -186,7 +186,7 @@ def test_register_status_and_bad_input(hermes):
     status = json.loads(handler('status {"device_id": "dev-status"}'))
     assert status["registered"] and status["relay_registered"] and status["gateway"]["name"] == "Test Mac"
     manifest = re.search(r"^version: (\S+)$", (PLUGIN_DIR / "plugin.yaml").read_text(), re.M).group(1)
-    assert status["version"] == manifest == "1.4.17"  # VERSION in core.py and plugin.yaml move together
+    assert status["version"] == manifest == "1.4.18"  # VERSION in core.py and plugin.yaml move together
     assert status["preferences"]["tasks"] == "all" and status["preferences"]["bots"] == "mentions"
     bad = json.loads(handler('register {"device_id": "x", "token": "zz"}'))
     assert bad["ok"] is False and "malformed" in bad["error"]
@@ -475,6 +475,28 @@ def test_watchman_bot_chat_and_apppush_deliver_each_card_once(hermes, monkeypatc
     # The apppush path of Watchman's cron job logs each delivery and labels its cards (29 Nov 2026).
     runs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("app push: cron delivery job=watch cards=2")]
     assert len(runs) == 2 and any("app push: sent kind=draft id=wa-" in r.getMessage() for r in caplog.records)
+
+
+def test_a_live_watchman_delivery_without_its_wrapper_still_makes_cards(hermes, caplog):
+    """The gateway delivers from its queue, outside the run: Watchman's output arrives unwrapped, with the job id
+    in the send metadata and no name, and was sent as one generic "Scheduled task" (29 Nov 2026)."""
+    import asyncio
+    import logging
+    caplog.set_level(logging.INFO, logger="hermes_app_push")
+    key, token = make_device(hermes[1], "live-watch")
+    push = sys.modules[hermes[1].__module__]._instance()
+    home = _core_module()._profile_homes()[0][1]
+    (home / "cron").mkdir(parents=True, exist_ok=True)
+    (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{"id": "livejob1", "name": "WhatsApp watch 3"}]}))
+    report = "<!-- wa: business:55@g.us -->\n**Dee (Site, business, 09:10)**: Gate?\nDraft:\n```\nOpen at 9.\n```"
+    before = len(pushes_for(token, "alert"))
+    assert asyncio.run(push.send_cron("all", report, "livejob1"))["success"]
+    new = pushes_for(token, "alert")[before:]
+    assert [opened(key, p)["kind"] for p in new] == ["draft"]
+    assert any(r.getMessage().startswith("app push: cron delivery job=livejob1 cards=1") for r in caplog.records)
+    # A job that is not a watch job stays one task notice.
+    (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{"id": "livejob2", "name": "Nightly backup"}]}))
+    assert asyncio.run(push.send_cron("all", "All good.", "livejob2"))["success"]
 
 
 def test_cron_delivery_and_dead_tokens(hermes):
