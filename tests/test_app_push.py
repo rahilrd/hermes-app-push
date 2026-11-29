@@ -186,7 +186,7 @@ def test_register_status_and_bad_input(hermes):
     status = json.loads(handler('status {"device_id": "dev-status"}'))
     assert status["registered"] and status["relay_registered"] and status["gateway"]["name"] == "Test Mac"
     manifest = re.search(r"^version: (\S+)$", (PLUGIN_DIR / "plugin.yaml").read_text(), re.M).group(1)
-    assert status["version"] == manifest == "1.4.16"  # VERSION in core.py and plugin.yaml move together
+    assert status["version"] == manifest == "1.4.17"  # VERSION in core.py and plugin.yaml move together
     assert status["preferences"]["tasks"] == "all" and status["preferences"]["bots"] == "mentions"
     bad = json.loads(handler('register {"device_id": "x", "token": "zz"}'))
     assert bad["ok"] is False and "malformed" in bad["error"]
@@ -499,6 +499,23 @@ def test_cron_delivery_and_dead_tokens(hermes):
     FakeRelay.dead_tokens.add(token)
     asyncio.run(push.send_cron("fail", "Cronjob Response: Again\n(job_id: job_9)\n----\n\nstill full"))
     assert "dev-cron" not in push.store.devices()
+
+
+def test_bare_apppush_target_resolves_in_a_multiplexing_gateway(hermes):
+    """The server runs one gateway for every profile. It reads a platform's home channel through the profile's
+    secret scope, which never sees the plugin's env var, so ``deliver: bot-chat,apppush`` lost its apppush half
+    without a log line (29 Nov 2026: five Watchman cards never reached the phone)."""
+    from agent.secret_scope import reset_secret_scope, set_multiplex_active, set_secret_scope
+    from cron.scheduler_delivery import _resolve_delivery_targets
+    job = {"id": "probe", "name": "probe", "deliver": "bot-chat,apppush"}
+    set_multiplex_active(True)
+    token = set_secret_scope({})
+    try:
+        targets = _resolve_delivery_targets(job)
+    finally:
+        reset_secret_scope(token)
+        set_multiplex_active(False)
+    assert [(t["platform"], t["chat_id"]) for t in targets] == [("bot-chat", ""), ("apppush", "all")]
 
 
 def test_relay_never_sees_content():

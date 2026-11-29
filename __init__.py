@@ -115,12 +115,19 @@ def _register_platform(ctx) -> None:
         return await _instance().send_cron(chat_id, message)
 
     os.environ.setdefault("HERMES_APP_PUSH_HOME", "all")  # bare ``deliver: apppush`` → every device
+
+    def home_seed():
+        # A multiplexing gateway reads a platform's home channel through each profile's secret scope, which
+        # never sees the env var above, so a bare ``apppush`` target was dropped without a word (29 Nov 2026).
+        # The config home is the other place Hermes looks; this seeds it in every profile.
+        return {"home_channel": {"chat_id": "all", "name": "Hermes app"}}
+
     try:
         ctx.register_platform(
             name=PLATFORM, label="Hermes app", adapter_factory=lambda cfg: AppPushAdapter(cfg),
             check_fn=lambda: True, validate_config=lambda cfg: True,
             is_connected=lambda cfg: bool(_instance().store.devices()),
-            cron_deliver_env_var="HERMES_APP_PUSH_HOME", standalone_sender_fn=standalone,
+            cron_deliver_env_var="HERMES_APP_PUSH_HOME", env_enablement_fn=home_seed, standalone_sender_fn=standalone,
             emoji="📱", pii_safe=True, max_message_length=4000,
             platform_hint="Deliveries become push notifications in the Hermes app: keep them short.")
     except Exception:
