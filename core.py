@@ -22,7 +22,7 @@ from .relay import DEAD_TOKEN_REASONS, Delivery, Relay
 from .store import WAITING_KINDS, Store, recent_reads
 
 logger = logging.getLogger("hermes_app_push")
-VERSION = "1.4.14"
+VERSION = "1.4.15"
 
 DEFAULT_PREFERENCES = {
     "approvals": True,          # approvals and questions
@@ -237,7 +237,7 @@ class Push:
 
         self.store.update(change)
         for request in released:
-            self.relay.enqueue(Delivery(device_id, request, on_done=self._done(device_id)))
+            self.relay.enqueue(Delivery(device_id, request, on_done=self._done(device_id), label="kind=released"))
 
     def activity(self, args: dict) -> dict:
         """The app started (``token``) or ended (no token) a Live Activity for a chat."""
@@ -289,7 +289,7 @@ class Push:
                ignore_presence: bool = False) -> bool:
         prefs = {**DEFAULT_PREFERENCES, **(device.get("preferences") or {})}
         kind = notice.kind
-        if kind in ("approval", "question", "widget") and not prefs["approvals"]:
+        if kind in ("approval", "question", "widget", "action") and not prefs["approvals"]:
             return False
         if kind == "password" and not prefs["passwords"]:
             return False
@@ -365,9 +365,25 @@ class Push:
                 self.store.update(lambda data, d=device_id, r=request, c=chats: data.setdefault("held", {})
                                   .setdefault(d, {}).__setitem__(notice.request_id, {"request": r, "chats": c}))
                 continue
-            if notice.kind == "draft" and not self.store.claim_draft(device_id, notice.id):
+            draft = notice.kind == "draft"
+            if draft and not self.store.claim_draft(device_id, notice.id):
                 continue
-            self.relay.enqueue(Delivery(device_id, request, on_done=self._done(device_id)))
+            if draft:
+                def _draft_done(result, d=device_id, nid=notice.id):
+                    self._handle_result(d, result)
+                    if result.get("status") != 200:
+                        self.store.release_draft(d, nid)
+                on_done = _draft_done
+                on_fail = lambda d=device_id, nid=notice.id: self.store.release_draft(d, nid)
+            else:
+                on_done = self._done(device_id)
+                on_fail = None
+            queued = self.relay.enqueue(Delivery(device_id, request, on_done=on_done, on_fail=on_fail,
+                                                 label=f"kind={notice.kind} id={notice.id}"))
+            if queued is False:
+                if draft:
+                    self.store.release_draft(device_id, notice.id)
+                continue
             sent += 1
             tracked.append(device_id)
         self._delivered(notice, tracked)
@@ -398,7 +414,7 @@ class Push:
             with contextlib.suppress(Exception):
                 request = notices.withdraw_request(device, ids, self.gateway(), len(state["requests"]),
                                                    recent_reads(state))
-                self.relay.enqueue(Delivery(device_id, request, on_done=self._done(device_id)))
+                self.relay.enqueue(Delivery(device_id, request, on_done=self._done(device_id), label="kind=withdraw"))
         # The withdraw is a background push, which iOS may never deliver to an app that isn't running: the
         # badge goes as its own push, so a request answered elsewhere doesn't stay on the icon.
         for device_id in state["badges"]:
@@ -445,14 +461,15 @@ class Push:
         if not device:
             return
         request = notices.read_request(device, claimed["read"], self.gateway(), claimed["open"])
-        self.relay.enqueue(Delivery(device_id, request, on_done=self._done(device_id)))
+        self.relay.enqueue(Delivery(device_id, request, on_done=self._done(device_id), label="kind=read"))
 
     def _flush_badge(self, device_id: str) -> None:
         """Sets the badge of a device away from the app when its count moved since it last showed one."""
         count = self.store.claim_badge(device_id)
         device = self.store.devices().get(device_id) if count is not None else None
         if device:
-            self.relay.enqueue(Delivery(device_id, notices.badge_request(device, count), on_done=self._done(device_id)))
+            self.relay.enqueue(Delivery(device_id, notices.badge_request(device, count), on_done=self._done(device_id),
+                                        label="kind=badge"))
 
     def _handle_result(self, device_id: str, result: dict) -> None:
         if result.get("status") == 410 or result.get("reason") in DEAD_TOKEN_REASONS:
@@ -480,7 +497,7 @@ class Push:
             self._activity_sent[key] = now
             request = notices.activity_request(device, activity, {**state, "gateway": self.gateway_name()},
                                                event=event, alert=alert)
-            self.relay.enqueue(Delivery(device_id, request))
+            self.relay.enqueue(Delivery(device_id, request, label="kind=activity"))
             if event == "end":
                 self.store.set_activity(device_id, None)
 
@@ -644,7 +661,7 @@ class Push:
         except Exception:
             logger.warning("app push: couldn't build a sync for %s", device_id, exc_info=True)
             return
-        self.relay.enqueue(Delivery(device_id, request, on_done=self._done(device_id)))
+        self.relay.enqueue(Delivery(device_id, request, on_done=self._done(device_id), label="kind=sync"))
 
     def on_pre_tool_call(self, tool_name: str = "", args: Any = None, session_id: str = "", **_: Any) -> None:
         args = args if isinstance(args, dict) else {}

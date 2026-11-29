@@ -186,7 +186,7 @@ def test_register_status_and_bad_input(hermes):
     status = json.loads(handler('status {"device_id": "dev-status"}'))
     assert status["registered"] and status["relay_registered"] and status["gateway"]["name"] == "Test Mac"
     manifest = re.search(r"^version: (\S+)$", (PLUGIN_DIR / "plugin.yaml").read_text(), re.M).group(1)
-    assert status["version"] == manifest == "1.4.13"  # VERSION in core.py and plugin.yaml move together
+    assert status["version"] == manifest == "1.4.15"  # VERSION in core.py and plugin.yaml move together
     assert status["preferences"]["tasks"] == "all" and status["preferences"]["bots"] == "mentions"
     bad = json.loads(handler('register {"device_id": "x", "token": "zz"}'))
     assert bad["ok"] is False and "malformed" in bad["error"]
@@ -422,12 +422,14 @@ def test_live_activity_updates(hermes):
     assert end["payload"]["aps"]["content-state"]["phase"] == "done" and "dismissal-date" in end["payload"]["aps"]
 
 
-def test_watchman_bot_chat_and_apppush_deliver_each_card_once(hermes, monkeypatch):
+def test_watchman_bot_chat_and_apppush_deliver_each_card_once(hermes, monkeypatch, caplog):
     import asyncio
+    import logging
     from cron.scheduler_delivery import bot_chat_message
     from hermes_cli import profiles
 
     plugins, handler = hermes
+    caplog.set_level(logging.INFO, logger="hermes_app_push")
     key, token = make_device(handler, "watchman")
     _, quiet = make_device(handler, "watchman-quiet", tasks="off")
     push = sys.modules[handler.__module__]._instance()
@@ -454,6 +456,11 @@ def test_watchman_bot_chat_and_apppush_deliver_each_card_once(hermes, monkeypatc
     assert second["whatsapp"]["needs_you"] == "Confirm the time."
     assert "draft" not in second["whatsapp"]
     assert not pushes_for(quiet, "alert")
+    # Every push leaves one log line: kind, card id and the relay's HTTP status, never the message text.
+    sent = [r.getMessage() for r in caplog.records if r.getMessage().startswith("app push: sent kind=draft")]
+    for card in (first, second):  # the second is the Needs You card without a draft
+        assert any(f"id={card['whatsapp']['card_id']} relay HTTP 200" in m for m in sent)
+    assert not any("side gate" in m or "Confirm the time" in m for m in sent)
 
     delivery = f"Cronjob Response: WhatsApp watch\n(job_id: watch)\n------\n\n{report}"
     assert asyncio.run(push.send_cron("all", delivery))["success"]

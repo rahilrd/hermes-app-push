@@ -39,6 +39,8 @@ class Delivery:
     request: dict
     attempts: int = 0
     on_done: Callable[[dict], None] | None = field(default=None, repr=False)
+    on_fail: Callable[[], None] | None = field(default=None, repr=False)
+    label: str = ""            # "kind=draft id=<card id>" for the log; never message text
 
 
 class RelayError(Exception):
@@ -89,7 +91,7 @@ class Relay:
 
     # -- sending ------------------------------------------------------------------------------------
 
-    def post(self, request: dict, client=None) -> dict:
+    def post(self, request: dict, client=None, label: str = "") -> dict:
         """Send one push now (blocking). Re-registers once if the relay no longer knows us."""
         import httpx
         owns = client is None
@@ -112,6 +114,8 @@ class Relay:
                     body = response.json()
                 except ValueError:
                     body = {}
+                logger.info("app push: sent %s relay HTTP %s apns %s", label or "kind=?", response.status_code,
+                            body.get("status", response.status_code))
                 body.setdefault("status", response.status_code)
                 return body
             raise RelayError("relay refused this installation")
@@ -119,13 +123,14 @@ class Relay:
             if owns:
                 client.close()
 
-    def enqueue(self, delivery: Delivery) -> None:
+    def enqueue(self, delivery: Delivery) -> bool:
         try:
             self._queue.put_nowait(delivery)
         except queue.Full:
             logger.warning("app push: queue full, dropping a notification")
-            return
+            return False
         self._start()
+        return True
 
     def _start(self) -> None:
         with self._lock:
@@ -149,13 +154,18 @@ class Relay:
     def _deliver(self, delivery: Delivery, client) -> None:
         while True:
             try:
-                result = self.post(delivery.request, client)
+                result = self.post(delivery.request, client, delivery.label)
                 break
             except Exception as exc:  # network, relay down, rate limit
                 delivery.attempts += 1
                 self.last_error = str(exc)
                 if delivery.attempts >= 3:
-                    logger.warning("app push: gave up on a notification: %s", exc)
+                    logger.warning("app push: gave up on a notification: %s %s", delivery.label, exc)
+                    if delivery.on_fail is not None:
+                        try:
+                            delivery.on_fail()
+                        except Exception:
+                            logger.debug("app push: failure callback failed", exc_info=True)
                     return
                 time.sleep(min(2 ** delivery.attempts, 8))
         self.last_ok_at, self.last_error = time.time(), None
