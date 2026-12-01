@@ -22,7 +22,7 @@ from .relay import DEAD_TOKEN_REASONS, Delivery, Relay
 from .store import WAITING_KINDS, Store, recent_reads
 
 logger = logging.getLogger("hermes_app_push")
-VERSION = "1.4.20"
+VERSION = "1.4.22"
 
 DEFAULT_PREFERENCES = {
     "approvals": True,          # approvals and questions
@@ -1159,8 +1159,10 @@ def _origin(user_message: Any) -> str:
         return "bot"
     # Pulse (the Conduit plugin) checks its chat still takes turns, and reports when it found nothing:
     # neither is news, so neither reply notifies (Rahil, 28 Nov 2026: "Pattu keeps notifying me that
-    # nothing is to be done"). A Pulse report with picks stays the person's news.
-    if text.startswith("Pulse delivery check ") or (text.startswith("Pulse report ") and "found nothing worth bringing up" in text):
+    # nothing is to be done"). A Pulse report with picks stays the person's news. Nor is the brief
+    # written again because something it named closed ("Pulse brief update", HQ Pulse plugin).
+    if text.startswith(("Pulse delivery check ", "Pulse brief update ")) or (
+            text.startswith("Pulse report ") and "found nothing worth bringing up" in text):
         return "quiet"
     return "person"
 

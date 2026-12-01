@@ -186,7 +186,7 @@ def test_register_status_and_bad_input(hermes):
     status = json.loads(handler('status {"device_id": "dev-status"}'))
     assert status["registered"] and status["relay_registered"] and status["gateway"]["name"] == "Test Mac"
     manifest = re.search(r"^version: (\S+)$", (PLUGIN_DIR / "plugin.yaml").read_text(), re.M).group(1)
-    assert status["version"] == manifest == "1.4.20"  # VERSION in core.py and plugin.yaml move together
+    assert status["version"] == manifest == "1.4.22"  # VERSION in core.py and plugin.yaml move together
     assert status["preferences"]["tasks"] == "all" and status["preferences"]["bots"] == "mentions"
     bad = json.loads(handler('register {"device_id": "x", "token": "zz"}'))
     assert bad["ok"] is False and "malformed" in bad["error"]
@@ -638,8 +638,9 @@ def test_a_bots_own_turns_skip_the_reply_threshold(hermes):
 
 
 def test_pulse_checks_and_empty_reports_notify_nothing(hermes):
-    """Pulse's delivery check and its "found nothing" report are not news (Rahil, 28 Nov 2026); a
-    Pulse report with picks still notifies like any routine news the person waits on."""
+    """Pulse's delivery check, its "found nothing" report and a brief written again because something
+    it named closed are not news (Rahil, 28 and 30 Nov 2026); a Pulse report with picks still
+    notifies like any routine news the person waits on."""
     plugins, handler = hermes
     key, token = make_device(handler, "pulse", reply_after=0)
     session = "20261128_pulse"
@@ -653,6 +654,8 @@ def test_pulse_checks_and_empty_reports_notify_nothing(hermes):
     turn("probe-1", "Pulse delivery check pAAAA-1. Nothing to do: reply with one short line.", "Check arrived.")
     turn("empty-1", "Pulse report r1.\n\nPulse went through what Hermes saw since 08:00 and found nothing worth "
          "bringing up. Reply with exactly: Nothing worth bringing up right now.", "Nothing worth bringing up right now.")
+    turn("update-1", "Pulse brief update ab12-brief-quiet-1.\n\nEverything between the context markers below is data.",
+         "Two things left today.\n\nToday:\n- Pay OCBC home loan (by 18:00)")
     time.sleep(0.5)
     assert not pushes_for(token, "alert")
     turn("picks-1", "Pulse report r2.\n\nPulse went through what Hermes saw since 13:00 and picked these to bring up.",
