@@ -14,6 +14,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import logging
 import re
 import time
 from datetime import datetime, timedelta
@@ -90,7 +91,7 @@ class Notice:
             return OPEN
         if self.kind == "approval" and self.extra.get("memory"):
             return MEMORY
-        if self.kind == "action":
+        if self.kind == "action" or (self.kind == "task_failed" and self.extra.get("buttons")):
             return ACTION if self.extra.get("buttons") else OPEN
         if self.kind == "draft" and not self.extra["whatsapp"].get("draft"):
             return DRAFT_NOTE
@@ -357,6 +358,7 @@ _WA_TAG = re.compile(r"<!--\s*wa:\s*(business|personal):([A-Za-z0-9._+-]{1,64}@[
 _WA_HEADER = re.compile(r"^\*\*(?P<label>[^*]+?)\*\*(?P<rest>.*)$")
 _WA_FENCE = re.compile(r"^(`{3,})([A-Za-z0-9_-]*)[ \t]*$")
 _WA_NEED = re.compile(r"^needs you\b[,:. \t]*", re.I)
+_UNREAD_TEXT = re.compile(r"text not captured|watch output was (?:cut|truncated)", re.I)
 _BOT_CRON = re.compile(r'^\[Cronjob "([^"\n]+)" output [^\n]*\]\n\n')
 
 
@@ -405,11 +407,56 @@ def message_time(label: str, now: datetime) -> datetime | None:
     return sent - timedelta(days=1) if sent > now + timedelta(minutes=5) else sent
 
 
-def whatsapp_cards(text: str, now: datetime | None = None) -> list[Notice]:
+def _hermes_now() -> datetime:
+    """Now in Hermes' configured zone (the zone Watchman writes header times in), else the host's
+    (R-321: a UTC host read Singapore header times 8 hours off)."""
+    try:
+        import hermes_time
+
+        return hermes_time.now()
+    except Exception:  # noqa: BLE001 - no Hermes here: the host's zone
+        return datetime.now().astimezone()
+
+
+# A run of digits that could be a phone number; `_is_phone` decides. "(+65)" is taken whole, and a full
+# stop or comma after it still ends it.
+_DIGITS = re.compile(r"(?<![\w/.,])(?:\(?\+)?\d[\d ()-]*\d(?![\w/])")
+ASKED_MAX = 80
+
+
+def _is_phone(run: str) -> bool:
+    """A country code and 8 to 15 digits, 8 to 10 digits grouped as a phone is ("9123 4567",
+    "98765-43210"), or an Indian mobile written bare. "Inv 20250708" and an ISO date are not."""
+    digits = re.sub(r"\D", "", run)
+    if "+" in run:
+        return 8 <= len(digits) <= 15
+    if re.fullmatch(r"\d{4}-\d\d-\d\d", run):
+        return False
+    if re.search(r"\d[ -]\d", run):
+        return 8 <= len(digits) <= 10
+    return bool(re.fullmatch(r"[6-9]\d{9}", run))
+
+
+def no_phone(text: str, mark: str = "") -> str:
+    """``text`` with every phone number swapped for ``mark``: a sender or chat with no name gives ""."""
+    masked = _DIGITS.sub(lambda m: mark if _is_phone(m[0]) else m[0], text)
+    return re.sub(r"\s{2,}", " ", masked).strip(" ,·-")
+
+
+def asked(text: str) -> str:
+    """The first line of what they asked, at most ASKED_MAX characters cut at a word, no phone numbers."""
+    line = no_phone(clip(text, MAX_BODY), "[number]")
+    if len(line) <= ASKED_MAX:
+        return line
+    head = line[:ASKED_MAX + 1]
+    return (head.rsplit(" ", 1)[0] if " " in head else line[:ASKED_MAX]).rstrip(" ,;:-") + ELLIPSIS
+
+
+def whatsapp_cards(text: str, now: datetime | None = None, gateway_name: str = "") -> list[Notice]:
     """Tagged Watchman cards (docs/tasks.md §8). Read line by line so tags inside drafts and
     fenced widget payloads can't be mistaken for more cards. A card about a message older than
     ALERT_MAX_AGE is left out: it is in the app, but it isn't news."""
-    now = (now or datetime.now()).astimezone()
+    now = now.astimezone() if now else _hermes_now()
     cards: list[Notice] = []
     tag: tuple[str, str] | None = None
     header: tuple[str, str, str, str] | None = None
@@ -426,6 +473,10 @@ def whatsapp_cards(text: str, now: datetime | None = None) -> list[Notice]:
         draft = "\n".join(draft_lines).strip()
         if not draft and need is None:
             return
+        # Watchman can't act on a card whose message text it never read (a cut watch output): log it, make no alert.
+        if _UNREAD_TEXT.search(f"{incoming} {need or ''} {draft}"):
+            logging.getLogger(__name__).warning("skipped a Watchman card with no message text: %s", label)
+            return
         account, jid = tag
         thread = f"wa:{account}:{jid}"
         sent = message_time(label, now)
@@ -435,8 +486,10 @@ def whatsapp_cards(text: str, now: datetime | None = None) -> list[Notice]:
         # The message, not the draft: a reworded draft or a recheck of the same message is no new alert.
         message = sent.isoformat(timespec="minutes") if sent else [label, incoming]
         alert_key = "wa-" + short_hash(json.dumps([thread, message], ensure_ascii=False))
-        fields = {"card_id": card_id, "account": account, "jid": jid, "sender": clip(redact(sender), 100),
-                  "chat": clip(redact(chat), 140), "incoming": cut(redact(incoming), MAX_BODY)}
+        # The banner reads "Shafi" or "Shafi · group" over the first line they asked (R-410).
+        who, where = no_phone(clip(redact(sender), 100)), no_phone(clip(redact(chat), 140))
+        fields = {"card_id": card_id, "account": account, "jid": jid, "sender": who,
+                  "chat": "" if where == who else where, "incoming": asked(redact(incoming))}
         if draft and (safe_draft := redact(draft)):
             fields["draft"] = safe_draft
         elif draft:
@@ -444,6 +497,7 @@ def whatsapp_cards(text: str, now: datetime | None = None) -> list[Notice]:
         if need is not None:
             fields["needs_you"] = clip(redact(need), MAX_BODY)
         cards.append(Notice(kind="draft", id=card_id, thread=thread, title="", body="", extra={"whatsapp": fields},
+                            hidden=f"Draft ready on {gateway_name}" if gateway_name else "Draft ready",
                             alert_key=alert_key))
 
     for raw in text.split("\n"):
@@ -513,18 +567,40 @@ def whatsapp_cards(text: str, now: datetime | None = None) -> list[Notice]:
 
 def cron_notices(*, job_id: str, name: str, gateway_name: str, text: str, failed: bool) -> list[Notice]:
     if not failed and is_watch_job(name):
-        return whatsapp_cards(text)
+        return whatsapp_cards(text, gateway_name=gateway_name)
     return [task(job_id=job_id, name=name, gateway_name=gateway_name, text=text, failed=failed)]
+
+
+RUN_AGAIN = {"id": "run_again", "title": "Run Again"}  # the app runs the job (POST /api/jobs/{id}/run)
+_FAILED_HEAD = re.compile(r"^\W*(?:Cron(?: job| watchdog| monitor)?\s+'[^']*'\s+)?(?:\w+\s+)?failed:?\s*", re.I)
+_NEXT_STEP = re.compile(r"\.\s+(?=[A-Z`])")
+
+
+def failure_reason(text: str) -> str:
+    """One plain line from Hermes' failure notice (cron/scheduler_failure_copy.py): the cause after
+    "Cron '<name>' failed:", without the hermes cron commands that follow it."""
+    line = plain(_HTML_COMMENT.sub("", text or "")).strip().splitlines()
+    head = _FAILED_HEAD.match(line[0] if line else "")
+    if head is None:
+        return ""  # the cause isn't on the first line: the caller says "Failed." only
+    line = line[0][head.end():].strip()
+    line = _NEXT_STEP.split(line, 1)[0].strip().rstrip(".")
+    return clip(line[:1].upper() + line[1:], 160) + "." if line else ""
 
 
 def task(*, job_id: str, name: str, gateway_name: str, text: str, failed: bool) -> Notice:
     body = first_lines(_HTML_COMMENT.sub("", text), 4, 400, breaks=True)
+    extra: dict[str, Any] = {"job_id": job_id, "failed": failed}
+    if failed and job_id:
+        # Only the redacted cause from the notice's first line, never Hermes' raw notice.
+        body = redact(failure_reason(text)) or "Failed."
+        extra["buttons"] = [dict(RUN_AGAIN)]
     return Notice(
         kind="task_failed" if failed else "task", id=f"task-{short_hash(job_id or name)}",
         thread=f"task:{job_id or name}", summary=name, title=name or "Scheduled task",
         subtitle="Failed" if failed else "", body=body or ("Failed." if failed else "Done."),
         hidden=(f"A task failed on {gateway_name}" if failed else f"A task finished on {gateway_name}"),
-        extra={"job_id": job_id, "failed": failed})
+        extra=extra)
 
 
 def card(kind: str, *, card_id: str, board: str, title: str, who: str, profile: str, project_id: str,
@@ -571,6 +647,28 @@ def tidied(*, profile: str, who: str, gateway_name: str, run: str, merged: int, 
         hidden=f"Skills were tidied on {gateway_name}",
         extra={"run": run, "merged": merged, "archived": archived, "stale": stale,
                **({"profile": profile, "bot": who} if profile else {})})
+
+
+DIGEST_WORDS = {  # a held notice's kind as a summary counts it: (one, many)
+    "reply": ("reply", "replies"), "task": ("task finished", "tasks finished"),
+    "task_failed": ("task failed", "tasks failed"), "message": ("message", "messages"),
+    "card_needs_you": ("card needs you", "cards need you"), "card_review": ("card to review", "cards to review"),
+    "card_stopped": ("card stopped", "cards stopped"), "card_done": ("card done", "cards done"),
+    "tidied": ("skills tidy", "skills tidies"), "action": ("action", "actions"),
+}
+
+
+def digest(*, name: str, profile: str, counts: dict[str, int], gateway_name: str) -> Notice:
+    """One summary per Bot for the notices held for a batch (docs/notifications.md §2, Batches): "Atlas: 3
+    updates" over "2 replies, 1 task finished". Only kinds and counts: no held text is kept or sent. It
+    travels as ``background`` (the app already shows that kind's own title and body), so the relay's
+    kind-only titles need nothing new."""
+    total = sum(counts.values())
+    parts = [f"{n} {DIGEST_WORDS.get(kind, ('update', 'updates'))[0 if n == 1 else 1]}" for kind, n in counts.items()]
+    return Notice(
+        kind="background", id=f"digest-{short_hash(name)}-{int(time.time())}", thread=f"digest:{short_hash(name)}",
+        summary=name, title=f"{name}: {total} update{'' if total == 1 else 's'}", body=clip(", ".join(parts), 240),
+        hidden=f"Updates on {gateway_name}", extra={"digest": True, "bot": name, **({"profile": profile} if profile else {})})
 
 
 def message(*, room_id: str, room: str, member_id: str, bot: str, gateway_name: str, text: str,

@@ -14,15 +14,17 @@ import socket
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Callable, Collection
+from zoneinfo import ZoneInfo
 
 from . import crypto, hostinfo, notices
 from .relay import DEAD_TOKEN_REASONS, Delivery, Relay
 from .store import WAITING_KINDS, Store, recent_reads
 
 logger = logging.getLogger("hermes_app_push")
-VERSION = "1.4.22"
+VERSION = "1.4.23"
 
 DEFAULT_PREFERENCES = {
     "approvals": True,          # approvals and questions
@@ -56,6 +58,14 @@ GONE_REASONS = {"delete", "archive", "prune", "ghost_prune", "empty_sweep"}
 # Surfaces whose replies the app reports. A messaging platform's own app already notifies, and cron
 # results come through the delivery platform.
 NOTIFY_PLATFORMS = {"", "api_server", "api", "tui", "desktop", "dashboard", "webui", "cli", "local", "acp"}
+# Fewer pushes (docs/notifications.md §2, Batches). Only these go the moment they happen: what Hermes is
+# paused on, and a Watchman draft (a reply is waiting). Every other notice is held and goes out as one
+# summary per Bot at the next of BATCH_HOURS on the phone's clock; nothing goes between QUIET_FROM and
+# QUIET_TO, and a draft held by the night goes at QUIET_TO. The phone's zone comes with ``register``.
+SEND_NOW = ("approval", "question", "password", "widget", "draft")
+BATCH_HOURS = (8, 13, 18)
+QUIET_FROM, QUIET_TO = 22, 8
+DEFAULT_ZONE = "Asia/Singapore"
 # One board watcher per process. A multiplexed gateway imports this plugin once per profile it serves,
 # each copy under its own module name (often from its own install), and a reload imports it again: the
 # registry lives on ``sys``, which every copy shares.
@@ -67,6 +77,33 @@ _SCOPE = __name__.rpartition(".")[0] or __name__
 
 class PushError(ValueError):
     pass
+
+
+def _tz(name: Any) -> tzinfo | None:
+    with contextlib.suppress(Exception):  # an unknown or malformed name
+        return ZoneInfo(str(name))
+    return None
+
+
+def _zone(device: dict) -> tzinfo:
+    """The zone the device last registered, else Singapore (a fixed +8 where the system has no zone data)."""
+    return _tz(device.get("time_zone")) or _tz(DEFAULT_ZONE) or timezone(timedelta(hours=8))
+
+
+def _next_at(after: float, zone: tzinfo, hours: tuple[int, ...]) -> float:
+    """The first time after ``after`` that the ``zone`` clock reads one of ``hours`` o'clock."""
+    local = datetime.fromtimestamp(after, zone)
+    for day in (0, 1):
+        for hour in hours:
+            slot = (local + timedelta(days=day)).replace(hour=hour, minute=0, second=0, microsecond=0)
+            if slot > local:
+                return slot.timestamp()
+    raise ValueError("no slot")  # unreachable: tomorrow's first hour is always later
+
+
+def _quiet(zone: tzinfo, now: float) -> bool:
+    hour = datetime.fromtimestamp(now, zone).hour
+    return hour >= QUIET_FROM or hour < QUIET_TO
 
 
 class Push:
@@ -129,6 +166,8 @@ class Push:
                   "platform": str(args.get("platform") or "ios")[:16], "name": str(args.get("name") or "")[:80],
                   "app_version": str(args.get("app_version") or "")[:32],
                   "preferences": _preferences(args.get("preferences") or {})}
+        if _tz(args.get("time_zone")):  # an older app sends none: the device keeps the zone it had
+            record["time_zone"] = str(args["time_zone"])
         self.store.put_device(device_id, record)
         _wake()  # the board watcher starts from now for this device without waiting out an idle pause
         relay = "ok"
@@ -353,6 +392,7 @@ class Push:
         resolved = [rid for rid, _ in state["resolved"]]
         read = recent_reads(state)
         tracked = []  # devices sent this notice: a read elsewhere clears a reply or Bot message there
+        held = []     # devices it was held for: counted as reached, never as read-clearable
         for device_id, device in state["devices"].items():
             wanted = self._wants(device_id, device, notice, walked_away)
             # Hermes waits on this one: if only the screen held it back, keep it for when the person leaves.
@@ -373,18 +413,12 @@ class Push:
             draft = notice.kind == "draft"
             if draft and not self.store.claim_draft(device_id, notice.alert_key or notice.id):
                 continue
-            if draft:
-                def _draft_done(result, d=device_id, nid=notice.id):
-                    self._handle_result(d, result)
-                    if result.get("status") != 200:
-                        self.store.release_draft(d, nid)
-                on_done = _draft_done
-                on_fail = lambda d=device_id, nid=notice.id: self.store.release_draft(d, nid)
-            else:
-                on_done = self._done(device_id)
-                on_fail = None
-            queued = self.relay.enqueue(Delivery(device_id, request, on_done=on_done, on_fail=on_fail,
-                                                 label=f"kind={notice.kind} id={notice.id}"))
+            if self._held(device_id, device, notice, request):
+                held.append(device_id)
+                continue
+            label = f"kind={notice.kind} id={notice.id}"
+            queued = self.relay.enqueue(self._draft_delivery(device_id, request, notice.id, label) if draft else
+                                        Delivery(device_id, request, on_done=self._done(device_id), label=label))
             if queued is False:
                 if draft:
                     self.store.release_draft(device_id, notice.id)
@@ -394,7 +428,69 @@ class Push:
         if notice.request_id and tracked:
             with contextlib.suppress(Exception):
                 self.store.note_shown(tracked)
-        return tracked
+        return tracked + held
+
+    def _draft_delivery(self, device_id: str, request: dict, notice_id: str, label: str) -> Delivery:
+        """A draft's send: when it didn't reach the device, its claim is given back so a recheck may alert again."""
+        def done(result: dict) -> None:
+            self._handle_result(device_id, result)
+            if result.get("status") != 200:
+                self.store.release_draft(device_id, notice_id)
+        return Delivery(device_id, request, on_done=done, label=label,
+                        on_fail=lambda: self.store.release_draft(device_id, notice_id))
+
+    def _held(self, device_id: str, device: dict, notice: notices.Notice, request: dict) -> bool:
+        """Queues the notice for its batch instead of sending it; True when it was. A draft is held only through
+        the night (it keeps its sealed request); anything not in SEND_NOW waits for the next batch."""
+        now = time.time()
+        if notice.kind == "draft":
+            if not _quiet(_zone(device), now):
+                return False
+            entry = {"kind": "draft", "request": request, "id": notice.id}
+        elif notice.kind in SEND_NOW:
+            return False
+        else:
+            profile = str(notice.extra.get("profile") or "")
+            entry = {"kind": notice.kind, "profile": profile, "name": str(notice.extra.get("bot") or _profile_title(profile))}
+        try:
+            self.store.hold_batch(device_id, {**entry, "at": now})
+        except Exception:  # the state lock stayed busy: send it now rather than lose it
+            logger.warning("app push: couldn't hold a notice for its batch", exc_info=True)
+            return False
+        return True
+
+    def flush_batches(self) -> int:
+        """Sends what has waited for its time: held drafts at QUIET_TO, the rest as one summary per Bot at the
+        next of BATCH_HOURS (counted from when each arrived, on the device's clock now). Returns what it sent."""
+        queued = self.store.read()["held_batch"]
+        if not queued:
+            return 0
+        now = time.time()
+        sent = 0
+        for device_id, device in self.store.devices().items():
+            zone = _zone(device)
+            if _quiet(zone, now):
+                continue  # a gateway that was down through a batch time still sends nothing at night
+            def due(entry: dict) -> bool:
+                return _next_at(entry["at"], zone, (QUIET_TO,) if entry["kind"] == "draft" else BATCH_HOURS) <= now
+            if not any(due(e) for e in queued.get(device_id) or []):
+                continue
+            state = self.store.read()
+            groups: dict[str, dict] = {}
+            for entry in self.store.take_batch(device_id, due):
+                if entry["kind"] == "draft":
+                    request = {**entry["request"], "expiration": int(now + 86_400)}
+                    sent += self.relay.enqueue(self._draft_delivery(device_id, request, entry["id"], "kind=draft held"))
+                    continue
+                group = groups.setdefault(entry["name"], {"profile": entry["profile"], "counts": {}})
+                group["counts"][entry["kind"]] = group["counts"].get(entry["kind"], 0) + 1
+            for name, group in groups.items():
+                notice = notices.digest(name=name, profile=group["profile"], counts=group["counts"],
+                                        gateway_name=self.gateway_name())
+                request = notices.apns_request(device, notice, self.gateway(), len(state["requests"]),
+                                               [rid for rid, _ in state["resolved"]], recent_reads(state))
+                sent += self.relay.enqueue(Delivery(device_id, request, on_done=self._done(device_id), label="kind=digest"))
+        return sent
 
     def _delivered(self, notice: notices.Notice, device_ids: list[str]) -> None:
         """Remembers which chat or room these devices were just notified about, and counts it unread on
@@ -532,7 +628,7 @@ class Push:
         if watch_output is not None:
             # The inbound report already carries the cards. Give them to the relay queue before
             # the Bot summarizes them.
-            for notice in notices.whatsapp_cards(watch_output):
+            for notice in notices.whatsapp_cards(watch_output, gateway_name=self.gateway_name()):
                 self.deliver(notice)
         if reports:
             self._activity(session_id, {"phase": "working", "step": "Thinking", "started_at": time.time(),
@@ -626,6 +722,11 @@ class Push:
             return
         ids = deleted_ids if isinstance(deleted_ids, list) else []
         chats = [key for key in dict.fromkeys([session_id, *ids]) if isinstance(key, str) and key]
+        # Its questions and approvals can't be answered any more (R-323): off every icon with their notifications.
+        waiting = [rid for rid, request in self.store.open_requests().items()
+                   if request.get("session") in chats or request.get("key") in chats]
+        if waiting:
+            self.withdraw(self.store.close_requests(waiting)[0])
         result = self.store.record_gone(chats) if chats else None
         if result is None:
             return
@@ -1025,6 +1126,10 @@ class Push:
                     continue
                 try:
                     request = notices.apns_request(device, notice, self.gateway(), len(state["requests"]), [], read)
+                    if self._held(device_id, device, notice, request):
+                        sent.add(device_id)
+                        reached = True
+                        continue
                     result = await asyncio.to_thread(self.relay.post, request, None, f"kind={notice.kind} id={notice.id}")
                 except Exception as exc:
                     if draft:
@@ -1409,6 +1514,11 @@ def _watch(registry: dict) -> None:
                         push.poll_tidies()
                 except Exception:
                     logger.debug("app push: tidy watch failed", exc_info=True)
+        for push in leaders:
+            try:
+                push.flush_batches()
+            except Exception:
+                logger.debug("app push: batch flush failed", exc_info=True)
         pace.after(busy)
 
 

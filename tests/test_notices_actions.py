@@ -246,3 +246,114 @@ def test_watchman_alerts_once_per_message_and_never_for_old_ones():
     assert notices.whatsapp_cards(card.format(when="26 Nov, 1:31 pm", draft="Sorry I missed you."), now=_AT) == []
     assert len(notices.whatsapp_cards(card.format(when="29 Nov, 9:05 am", draft="Hi"), now=_AT)) == 1
     assert notices.whatsapp_cards(card.format(when="29 Nov, 8:59 am", draft="Hi"), now=_AT) == []
+
+
+def test_watchman_reads_a_header_time_in_hermes_zone_not_the_hosts(monkeypatch):
+    """R-321: on a UTC host a header "1:39 pm" written in Singapore time read as 13:39 UTC, so a
+    minute-old message looked 16 hours old and its alert was dropped."""
+    import time
+
+    import pytest
+    hermes_time = pytest.importorskip("hermes_time")
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    monkeypatch.setenv("TZ", "UTC")
+    time.tzset()
+    monkeypatch.setenv("HERMES_TIMEZONE", "Asia/Singapore")
+    hermes_time.reset_cache()
+    try:
+        sent = datetime.now(ZoneInfo("Asia/Singapore"))
+        card = "<!-- wa: personal:150@lid -->\n**Mital (Personal, {when})**: I need to talk\nDraft: Calling you now."
+        # A time alone (the app's form for today) and a day with a time 20 hours back, past ALERT_MAX_AGE.
+        assert len(notices.whatsapp_cards(card.format(when=f"{sent:%H:%M}"))) == 1
+        old = sent - timedelta(hours=20)
+        assert notices.whatsapp_cards(card.format(when=f"{old.day} {old:%b}, {old:%H:%M}")) == []
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+        hermes_time.reset_cache()
+
+
+def test_draft_alert_names_the_sender_and_what_they_asked_without_phone_numbers(monkeypatch):
+    """R-410: the Watchman alert shows who wrote and the first line they asked, never a phone number."""
+    monkeypatch.setattr(notices, "redact", lambda text: text)
+    report = ("<!-- wa: business:6591234567@s.whatsapp.net -->\n"
+              "**Shafi (Business, 20:40)**: \"Can you confirm the panel size for the master wardrobe, "
+              "and is the laminate 1 mm or 0.8 mm?\"\n"
+              "```\nConfirmed, 2400 x 600 mm.\n```\nSource: Test fixture\n\n"
+              "<!-- wa: business:120363@g.us -->\n"
+              "**+91 98765 43210 (Pune Site Team, business, 20:45)**: Call me on +65 9123 4567 about the 2026-12-03 drop\n"
+              "```\nWill call.\n```\nSource: Test fixture")
+    direct, group = (card.extra["whatsapp"] for card in notices.whatsapp_cards(report, now=_AT))
+    assert (direct["sender"], direct["chat"]) == ("Shafi", "")  # one name, not "Shafi · Shafi"
+    assert direct["incoming"] == "Can you confirm the panel size for the master wardrobe, and is the laminate 1 mm…"
+    assert len(direct["incoming"]) <= 81
+    assert (group["sender"], group["chat"]) == ("", "Pune Site Team")
+    assert group["incoming"] == "Call me on [number] about the 2026-12-03 drop"
+    assert not any(digits in json.dumps([direct, group]) for digits in ("98765", "43210", "9123 4567"))
+
+
+def test_phone_numbers_are_masked_by_shape_and_the_lock_screen_names_the_gateway(monkeypatch):
+    """R-410 review: a number before a full stop or comma, and "(+65) ...", are masked whole; an invoice
+    number or a date is not. A hidden preview says "Draft ready on <gateway>"."""
+    assert notices.no_phone("Call +91 98765 43210.", "[number]") == "Call [number]."
+    assert notices.no_phone("Call +91 98765 43210, then send", "[number]") == "Call [number], then send"
+    assert notices.no_phone("Ring (+65) 8123-4567 now", "[number]") == "Ring [number] now"
+    assert notices.no_phone("Mobile 98765 43210 or 9876543210", "[number]") == "Mobile [number] or [number]"
+    for kept in ("Inv 20250708 is due", "Drop on 2026-12-03", "INR 1,51,71,535 paid", "Panel 2400 x 600 mm"):
+        assert notices.no_phone(kept, "[number]") == kept
+    monkeypatch.setattr(notices, "redact", lambda text: text)
+    # The header time is now's, so the alert is never "old" whatever the hour the test runs.
+    report = f"<!-- wa: business:145@lid -->\n**Ada (Business, {notices._hermes_now():%H:%M})**: Hi\nDraft: Hello"
+    card, = notices.cron_notices(job_id="x", name="WhatsApp watch", gateway_name="Home Server", text=report, failed=False)
+    assert card.hidden == "Draft ready on Home Server"
+
+
+# R-370: a failed scheduled task alerts once, with one plain reason line and Run Again.
+_GENERIC = ("⚠️ Cron 'Morning brief' failed: Connection refused by mail server. See the full run with "
+            "`hermes cron runs abc123` (output saved under ~/.hermes/cron/output/abc123/); run it again with "
+            "`hermes cron run abc123`, edit it with `hermes cron edit abc123`, or pause it with `hermes cron pause abc123`.")
+_STALL = ("⚠️ Cron 'Site Chotu digest' failed: the job stalled, it stopped doing anything for too long and was cut "
+          "off. Check what it was doing in the saved output under ~/.hermes/cron/output/x/ (`hermes cron runs x`), "
+          "then run it again with `hermes cron run x`.")
+
+
+def test_failure_reason_is_one_plain_line():
+    assert notices.failure_reason(_GENERIC) == "Connection refused by mail server."
+    assert notices.failure_reason(_STALL) == ("The job stalled, it stopped doing anything for too long and was "
+                                              "cut off.")
+    assert notices.failure_reason("Failed") == ""
+
+
+def test_failed_task_carries_run_again_and_reason(monkeypatch):
+    monkeypatch.setattr(notices, "redact", lambda text: str(text or "").replace("s3cret", "***"))
+    n, = notices.cron_notices(job_id="abc123", name="Morning brief", gateway_name="HQ", text=_GENERIC, failed=True)
+    assert n.kind == "task_failed" and n.body == "Connection refused by mail server."
+    assert n.extra["job_id"] == "abc123" and n.extra["buttons"] == [{"id": "run_again", "title": "Run Again"}]
+    assert n.category == notices.ACTION
+    # A finished task, and a failure with no job id to run, keep the plain TASK card.
+    ok, = notices.cron_notices(job_id="abc123", name="Morning brief", gateway_name="HQ", text="Done", failed=False)
+    assert "buttons" not in ok.extra and ok.category == notices.TASK
+    anon, = notices.cron_notices(job_id="", name="Watch", gateway_name="HQ", text=_GENERIC, failed=True)
+    assert "buttons" not in anon.extra and anon.category == notices.TASK
+
+
+def test_failed_task_reason_is_redacted_and_never_raw(monkeypatch):
+    monkeypatch.setattr(notices, "redact", lambda text: str(text or "").replace("s3cret", "***"))
+    leaked = "⚠️ Cron 'Sync' failed: token s3cret rejected. See the full run with `hermes cron runs j`."
+    n, = notices.cron_notices(job_id="j", name="Sync", gateway_name="HQ", text=leaked, failed=True)
+    assert n.body == "Token *** rejected."
+    # The cause isn't on the first line: "Failed." only, never Hermes' multi-line text.
+    later = "Run summary\nsecond line s3cret\n⚠️ Cron 'Sync' failed: boom."
+    n, = notices.cron_notices(job_id="j", name="Sync", gateway_name="HQ", text=later, failed=True)
+    assert n.body == "Failed."
+    # A redactor that can't run fails closed.
+    monkeypatch.setattr(notices, "redact", lambda text: "")
+    n, = notices.cron_notices(job_id="j", name="Sync", gateway_name="HQ", text=leaked, failed=True)
+    assert n.body == "Failed."
+
+
+def test_card_with_uncaptured_text_makes_no_notice():
+    report = ("<!-- wa: business:1@s.whatsapp.net -->\n**Ava (Chat, business, 4 Dec 02:15)**: Message text not captured "
+              "because the watch output was truncated\nNeeds you: Reply to Ava.")
+    assert notices.whatsapp_cards(report, now=_AT) == []

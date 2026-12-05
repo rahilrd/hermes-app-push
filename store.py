@@ -63,6 +63,11 @@ DELIVERED_MAX = 100
 UNREAD_MAX = 400
 MAX_BADGE = 9999  # the relay's ceiling for a badge-only push
 KINDS = ("chats", "rooms")
+# Notices held for a batch or quiet hours (core.py ``Push._held``): the longest one waits is a night plus a
+# day, so 48 hours covers a gateway that was down meanwhile; older ones are news no more. Per device at
+# most MAX_HELD, the oldest dropped first (a held draft carries its sealed request, a few KB).
+BATCH_TTL = 48 * 3600
+MAX_HELD = 100
 # Open requests count only while the person can still answer them (#86). One past its deadline (and a
 # moment for its close hook) or, without a deadline, older than OPEN_REQUEST_MAX_AGE is gone. A question,
 # approval or password prompt waits inside the Hermes process that asked: a restart or a crash ends that
@@ -96,7 +101,7 @@ def data_dir() -> Path:
 def _empty() -> dict:
     return {"version": 1, "devices": {}, "requests": {}, "resolved": [], "presence": {}, "activities": {},
             "installation": {}, "sync": {}, "reads": {"chats": {}, "rooms": {}}, "delivered": {}, "cleared": {},
-            "badges": {}, "read_pushes": {}}
+            "badges": {}, "read_pushes": {}, "held_batch": {}}
 
 
 class StoreBusy(TimeoutError):
@@ -261,6 +266,25 @@ class Store:
 
     def release_draft(self, device_id: str, card_id: str) -> None:
         self.update(lambda state: state.get("draft_notices", {}).pop(f"{device_id}:{card_id}", None))
+
+    def hold_batch(self, device_id: str, entry: dict) -> None:
+        def hold(state: dict) -> None:
+            queue = state["held_batch"].setdefault(device_id, [])
+            queue.append(entry)
+            del queue[:-MAX_HELD]
+        self.update(hold)
+
+    def take_batch(self, device_id: str, due: Callable[[dict], bool]) -> list[dict]:
+        """The held notices ``due`` calls ripe, removed from the queue; those older than BATCH_TTL are dropped."""
+        def take(state: dict) -> list[dict]:
+            now = time.time()
+            fresh = [e for e in state["held_batch"].get(device_id) or [] if now - e["at"] < BATCH_TTL]
+            ripe = [e for e in fresh if due(e)]
+            state["held_batch"][device_id] = [e for e in fresh if e not in ripe]
+            if not state["held_batch"][device_id]:
+                del state["held_batch"][device_id]
+            return ripe
+        return self.update(take)
 
     def claim_routine(self, key: str, route: str) -> bool:
         """One announcement per routine result. A routine's output reaches the app twice: straight from cron
@@ -596,7 +620,7 @@ def _record_read(state: dict, reader: str, chats: list[str], rooms: list[str]) -
 
 
 def _forget(state: dict, device_id: str) -> bool:
-    for key in ("presence", "activities", "sync", "delivered", "cleared", "badges", "read_pushes"):
+    for key in ("presence", "activities", "sync", "delivered", "cleared", "badges", "read_pushes", "held_batch"):
         state[key].pop(device_id, None)
     return state["devices"].pop(device_id, None) is not None
 

@@ -32,9 +32,21 @@ if not os.environ.get("HERMES_SOURCE"):
 SOURCE = Path(os.environ["HERMES_SOURCE"]).expanduser()
 SECRET = "sk-FAKE-not-a-real-key-0000000000000000"  # test fixture, never a real key
 
+# Live-Hermes guard (Tools/live_hermes_guard.py): first, before any temp folder is made.
+sys.path[:0] = [str(p) for p in Path(__file__).resolve().parents if (p / "live_hermes_guard.py").exists()][:1]
+import live_hermes_guard  # noqa: E402
+
+live_hermes_guard.enforce()
 HOME = Path(tempfile.mkdtemp(prefix="hermes-app-push-test-"))
 os.environ["HERMES_HOME"] = str(HOME)
 sys.path.insert(0, str(SOURCE))
+live_hermes_guard.enforce(HOME)
+# Hermes shares one kanban root across profiles (`kanban_db.kanban_home`), and an inherited
+# HERMES_KANBAN_* pin (a real install's, when Hermes runs these tests itself) outranks the throwaway
+# HERMES_HOME: on 1 Dec 2026 that put 2 test cards on the live "cards" board. Pin the kanban to HOME.
+for _var in [v for v in os.environ if v.startswith("HERMES_KANBAN_")]:
+    del os.environ[_var]
+os.environ["HERMES_KANBAN_HOME"] = str(HOME)
 
 
 class FakeRelay(BaseHTTPRequestHandler):
@@ -69,6 +81,16 @@ class FakeRelay(BaseHTTPRequestHandler):
                 return self._json(200, {"status": 410, "reason": "Unregistered"})
             return self._json(200, {"status": 200, "apns_id": f"apns-{len(FakeRelay.pushes)}"})
         self._json(404, {})
+
+
+@pytest.fixture(autouse=True)
+def kanban_stays_in_the_throwaway_home():
+    """Fails any test whose kanban database would sit outside the throwaway home (a live board)."""
+    from hermes_cli import kanban_db
+    for board in (None, "cards", "quiet", "ops"):
+        path = kanban_db.kanban_db_path(board).resolve()
+        live_hermes_guard.check(path, "kanban database")
+        assert path.is_relative_to(HOME.resolve()), f"kanban database {path} is outside the throwaway home {HOME}"
 
 
 @pytest.fixture(scope="session")
@@ -186,7 +208,7 @@ def test_register_status_and_bad_input(hermes):
     status = json.loads(handler('status {"device_id": "dev-status"}'))
     assert status["registered"] and status["relay_registered"] and status["gateway"]["name"] == "Test Mac"
     manifest = re.search(r"^version: (\S+)$", (PLUGIN_DIR / "plugin.yaml").read_text(), re.M).group(1)
-    assert status["version"] == manifest == "1.4.22"  # VERSION in core.py and plugin.yaml move together
+    assert status["version"] == manifest == "1.4.23"  # VERSION in core.py and plugin.yaml move together
     assert status["preferences"]["tasks"] == "all" and status["preferences"]["bots"] == "mentions"
     bad = json.loads(handler('register {"device_id": "x", "token": "zz"}'))
     assert bad["ok"] is False and "malformed" in bad["error"]
@@ -574,6 +596,17 @@ def _core_module():
                 and str(m.__file__).endswith(os.path.join("hermes-app-push", "core.py")))
 
 
+@pytest.fixture(autouse=True)
+def pushes_go_at_once(hermes, monkeypatch):
+    """These tests watch each notice arrive the moment it happens: no batches, no quiet hours (those are
+    tested in test_batching.py). Every copy of the plugin Hermes loaded gets it."""
+    for module in list(sys.modules.values()):
+        if str(getattr(module, "__file__", "") or "").endswith(os.path.join("hermes-app-push", "core.py")):
+            monkeypatch.setattr(module, "SEND_NOW", tuple(module.notices.KINDS))
+            monkeypatch.setattr(module, "QUIET_FROM", 24)
+            monkeypatch.setattr(module, "QUIET_TO", 0)
+
+
 def test_answer_routes_and_live_presence(hermes, monkeypatch):
     plugins, handler = hermes
     core = _core_module()
@@ -931,6 +964,8 @@ def _import_copy(name: str):
     module.__package__, module.__path__ = name, [str(PLUGIN_DIR)]
     sys.modules[name] = module
     spec.loader.exec_module(module)
+    core = sys.modules[name + ".core"]  # these copies send at once too, like pushes_go_at_once
+    core.SEND_NOW, core.QUIET_FROM, core.QUIET_TO = tuple(core.notices.KINDS), 24, 0
     return module
 
 
@@ -1927,6 +1962,18 @@ def test_a_session_moved_to_another_profile_keeps_counting(reading):
                         deleted_ids=["20261026_other", chat])
     assert push.store.read()["badges"]["dev-moved-phone"]["chats"] == []
 
+
+
+def test_a_deleted_chat_takes_its_open_question_off_the_badge(reading):
+    """R-323: deleting a chat whose question or approval still waited left it open (counted on the badge,
+    its notification kept, a held one released later) until the six-hour sweep."""
+    plugins, handler, push, later = reading
+    chat, other = "20261203_gone_asking", "20261203_still_asking"
+    push.store.open_request("q-gone", {"kind": "approval", "session": chat})
+    push.store.open_request("q-kept", {"kind": "approval", "session": other})
+    plugins.invoke_hook("on_session_delete", session_id=chat, reason="delete", profile=None)
+    assert "q-gone" not in push.store.open_requests() and "q-kept" in push.store.open_requests()
+    push.store.close_requests(["q-kept"])
 
 def test_news_read_before_its_notice_goes_nowhere(reading, monkeypatch):
     """A reply or a Bot's message read on another device before its notice goes (the Mac had the chat open;

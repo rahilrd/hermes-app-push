@@ -30,10 +30,16 @@ SOURCE = os.environ.get("HERMES_SOURCE")
 pytestmark = pytest.mark.skipif(not (RELAY and LOG and PUBLIC_KEY and SOURCE), reason="needs a local relay, fake APNs and HERMES_SOURCE")
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
+# Live-Hermes guard (Tools/live_hermes_guard.py): first, before any temp folder is made.
+sys.path[:0] = [str(p) for p in Path(__file__).resolve().parents if (p / "live_hermes_guard.py").exists()][:1]
+import live_hermes_guard  # noqa: E402
+
+live_hermes_guard.enforce()
 HOME = Path(tempfile.mkdtemp(prefix="hermes-app-push-e2e-"))
 if RELAY and LOG and PUBLIC_KEY and SOURCE:  # only when this module runs: the unit tests set their own home
     os.environ["HERMES_HOME"] = str(HOME)
     sys.path.insert(0, str(Path(SOURCE).expanduser()))
+    live_hermes_guard.enforce(HOME)
 
 
 def crypto_module():
